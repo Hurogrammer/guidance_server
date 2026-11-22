@@ -1,6 +1,6 @@
 package esum.escm.guidance_server.menu;
 
-import esum.escm.guidance_server.content.VideoStorage;
+import esum.escm.guidance_server.content.ContentService;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -20,9 +20,9 @@ public class MenuDeletionService {
             row.getString("MENU_ID"), normalized(row.getString("PARENT_ID")),
             normalized(row.getString("MENU_LVL")), normalized(row.getString("USR_TPC")));
     private final JdbcTemplate jdbc;
-    private final VideoStorage videos;
+    private final ContentService content;
 
-    public MenuDeletionService(JdbcTemplate jdbc, VideoStorage videos) { this.jdbc = jdbc; this.videos = videos; }
+    public MenuDeletionService(JdbcTemplate jdbc, ContentService content) { this.jdbc = jdbc; this.content = content; }
 
     @Transactional
     public void delete(String id) {
@@ -61,10 +61,7 @@ public class MenuDeletionService {
         // Content writes also lock their menu, so no new attached blocks can race this cleanup.
         // Pending uploads have no MENU_ID and are left alone. All writes roll back on failure.
         for (MenuRow menu : branch) {
-            jdbc.query("SELECT CONTENT FROM `CONTENT BLOCKS` WHERE MENU_ID = ? AND TYPE = 'video' AND OCTET_LENGTH(CONTENT) = ? FOR UPDATE",
-                    (row, index) -> row.getBytes("CONTENT"), menu.id(), VideoStorage.REFERENCE_BYTES).forEach(videos::deleteAfterCommit);
-            jdbc.update("DELETE FROM `CONTENT BLOCKS` WHERE MENU_ID = ?", menu.id());
-            jdbc.update("DELETE FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = ?", menu.id());
+            content.deleteForPage(menu.id());
         }
         for (int i = branch.size() - 1; i >= 0; i--) {
             if (jdbc.update("DELETE FROM PT_MENU_AMN WHERE MENU_ID = ?", branch.get(i).id()) != 1) {

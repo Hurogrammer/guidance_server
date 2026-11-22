@@ -1,68 +1,66 @@
 package esum.escm.guidance_server.codeupload;
 
 import esum.escm.guidance_server.content.ContentService;
-import org.springframework.dao.DuplicateKeyException;
+import esum.escm.guidance_server.entities.JavaCode;
+import esum.escm.guidance_server.repositories.JavaCodeRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
-import java.util.Optional;
 import java.util.regex.Pattern;
 
 @Service
 public class CodeUploadService {
-    private static final String KEY_CONDITION = " WHERE `PACKAGE` = ? AND `CLASS_NAME` = ?";
-    private static final String INSERT = """
-            INSERT INTO `JAVA_CODES` (`CLASS_TYPE`, `PACKAGE`, `CLASS_NAME`, `IMPORTS`, `CODE`, `LANGUAGE_NAME`)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """;
-    private static final String SELECT_REVISION =
-            "SELECT `PACKAGE`, `CLASS_NAME`, `CODE_REVISION` FROM `JAVA_CODES`" + KEY_CONDITION;
-    private static final String SELECT_SOURCE =
-            "SELECT `PACKAGE`, `CLASS_NAME`, `CLASS_TYPE`, `LANGUAGE_NAME`, `CODE` FROM `JAVA_CODES`" + KEY_CONDITION;
-    private static final String UPDATE = """
-            UPDATE `JAVA_CODES` SET `CLASS_TYPE` = ?, `IMPORTS` = ?, `CODE` = ?, `LANGUAGE_NAME` = ?,
-                                    `CODE_REVISION` = `CODE_REVISION` + 1
-            """ + KEY_CONDITION;
     private static final Pattern IF_MATCH = Pattern.compile('"' + "[0-9a-f]{64}" + '"');
     private static final HexFormat HEX = HexFormat.of();
-    private final JdbcTemplate jdbc;
+    private final JavaCodeRepository sources;
     private final ContentService content;
+    private final TransactionTemplate creates;
 
-    public CodeUploadService(JdbcTemplate jdbc, ContentService content) {
-        this.jdbc = jdbc;
+    public CodeUploadService(JavaCodeRepository sources, ContentService content, PlatformTransactionManager transactions) {
+        this.sources = sources;
         this.content = content;
+        this.creates = new TransactionTemplate(transactions);
+        this.creates.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
     @Transactional(readOnly = true)
     public Source get(String blockId) {
         var key = CodeSourceKey.fromReference(content.codeReference(blockId));
-        return jdbc.query(SELECT_SOURCE, (row, index) -> new Source(row.getString("PACKAGE"),
-                        row.getString("CLASS_NAME"), row.getString("CLASS_TYPE"), row.getString("LANGUAGE_NAME"), row.getString("CODE")),
-                key.packageName(), key.className())
-                .stream().findFirst().orElseThrow(CodeUploadService::sourceNotFound);
+        var existing = sources.findById(key).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Source code not found."));
+        return new Source(existing.getId().packageName(), existing.getId().className(), existing.getClassType(),
+                existing.getLanguageName(), existing.getCode());
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result create(String menuId, String userType, String admin, CodeUploadRequest request) {
         var source = request.validated();
         var key = new CodeSourceKey(source.packageName(), source.className());
         try {
-            jdbc.update(INSERT, source.classType(), key.packageName(), key.className(),
-                    source.imports(), source.code(), source.languageName());
-        } catch (DuplicateKeyException error) {
-            var existing = findRevision(key, false).orElseThrow(() -> error);
-            return new Result(HttpStatus.CONFLICT, existing.token());
+            return creates.execute(status -> {
+                var existing = sources.findRevision(key);
+                if (existing.isPresent()) return conflict(existing.get());
+                try {
+                    sources.saveAndFlush(new JavaCode(key, source.classType(), source.imports(), source.code(), source.languageName()));
+                } catch (DataIntegrityViolationException error) {
+                    throw new SourceInsertFailure(error);
+                }
+                content.attachCode(menuId, userType, key.reference(), source.description(), source.allowAi(), admin);
+                return new Result(HttpStatus.CREATED, null);
+            });
+        } catch (SourceInsertFailure error) {
+            // Hibernate must roll back the failed insert before reading the winning transaction.
+            return sources.findRevision(key).map(CodeUploadService::conflict).orElseThrow(error::databaseError);
         }
-        content.attachCode(menuId, userType, key.reference(), source.description(), source.allowAi(), admin);
-        return new Result(HttpStatus.CREATED, null);
     }
 
     @Transactional
@@ -70,44 +68,39 @@ public class CodeUploadService {
         if (ifMatch == null) throw new ResponseStatusException(HttpStatus.PRECONDITION_REQUIRED, "Confirm the replacement first.");
         if (!IF_MATCH.matcher(ifMatch).matches()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid code revision.");
         var source = request.validated();
-        var revision = findRevision(new CodeSourceKey(source.packageName(), source.className()), true);
+        var revision = sources.lockSource(source.packageName(), source.className());
         if (revision.isEmpty()) return new Result(HttpStatus.PRECONDITION_FAILED, null);
         var existing = revision.get();
-        String current = existing.token();
+        // The locked entity carries the stored key, including its original case.
+        var key = existing.getId();
+        String current = token(key, existing.getRevision());
         if (!ifMatch.equals('"' + current + '"')) return new Result(HttpStatus.PRECONDITION_FAILED, current);
 
-        // Use the stored key so case-insensitive primary-key matches have one canonical reference.
-        var key = existing.key();
-        jdbc.update(UPDATE, source.classType(), source.imports(), source.code(), source.languageName(),
-                key.packageName(), key.className());
+        existing.replace(source.classType(), source.imports(), source.code(), source.languageName());
         content.attachCode(menuId, userType, key.reference(), source.description(), source.allowAi(), admin);
         content.updateLinkedCodeAllowAi(key.reference(), source.allowAi());
         return new Result(HttpStatus.NO_CONTENT, null);
     }
 
-    private Optional<SourceRevision> findRevision(CodeSourceKey key, boolean lock) {
-        String sql = lock ? SELECT_REVISION + " FOR UPDATE" : SELECT_REVISION;
-        return jdbc.query(sql, (row, index) -> new SourceRevision(
-                        new CodeSourceKey(row.getString("PACKAGE"), row.getString("CLASS_NAME")), row.getLong("CODE_REVISION")),
-                key.packageName(), key.className()).stream().findFirst();
+    private static Result conflict(JavaCodeRepository.Revision existing) {
+        return new Result(HttpStatus.CONFLICT, token(existing.getId(), existing.getRevision()));
     }
 
-    private static ResponseStatusException sourceNotFound() {
-        return new ResponseStatusException(HttpStatus.NOT_FOUND, "Source code not found.");
-    }
-
-    private record SourceRevision(CodeSourceKey key, long revision) {
-        String token() {
-            String value = HEX.formatHex(key.packageName().getBytes(StandardCharsets.UTF_8)) + ':'
-                    + HEX.formatHex(key.className().getBytes(StandardCharsets.UTF_8)) + ':' + revision;
-            try {
-                return HEX.formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
-            } catch (NoSuchAlgorithmException error) {
-                throw new IllegalStateException("SHA-256 is unavailable", error);
-            }
+    private static String token(CodeSourceKey key, long revision) {
+        String value = HEX.formatHex(key.packageName().getBytes(StandardCharsets.UTF_8)) + ':'
+                + HEX.formatHex(key.className().getBytes(StandardCharsets.UTF_8)) + ':' + revision;
+        try {
+            return HEX.formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is unavailable", error);
         }
     }
 
     record Result(HttpStatus status, String revision) {}
     record Source(String packageName, String className, String classType, String languageName, String code) {}
+
+    private static class SourceInsertFailure extends RuntimeException {
+        SourceInsertFailure(DataIntegrityViolationException cause) { super(cause); }
+        DataIntegrityViolationException databaseError() { return (DataIntegrityViolationException) getCause(); }
+    }
 }

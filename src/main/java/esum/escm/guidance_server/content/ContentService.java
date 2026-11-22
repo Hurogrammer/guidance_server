@@ -2,11 +2,18 @@ package esum.escm.guidance_server.content;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import esum.escm.guidance_server.codeupload.CodeSourceKey;
-import org.springframework.http.HttpStatus;
+import esum.escm.guidance_server.entities.ContentBlock;
+import esum.escm.guidance_server.entities.PageCodeCommentKey;
+import esum.escm.guidance_server.entities.UploadedCodeComment;
+import esum.escm.guidance_server.repositories.ContentBlockPayloadRepository;
+import esum.escm.guidance_server.repositories.ContentBlockRepository;
+import esum.escm.guidance_server.repositories.UploadedCodeCommentRepository;
+import org.hibernate.Hibernate;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
+import org.springframework.dao.DataRetrievalFailureException;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -15,7 +22,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.net.URI;
-import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,20 +32,22 @@ import java.util.regex.Pattern;
 
 @Service
 public class ContentService {
-    private static final String TABLE = "`CONTENT BLOCKS`";
-    private static final String CODE_REFERENCE = "COALESCE(FILE_NAME, BODY)";
-    private static final String COMMENT_REFERENCE = "CONCAT(`PACKAGE`, '.', `CLASS`)";
-    private static final String COLUMNS = "ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CONTENT_TYPE, FILE_SIZE, CREATED_BY, ALLOW_AI, IS_OPENED";
     private static final Set<String> TYPES = Set.of("text", "image", "video", "file");
     private static final Pattern FILE_PATH = Pattern.compile("(?:.*/)?api/files/([0-9a-fA-F-]{36})");
-    private static final RowMapper<BlockRow> MAPPER = (row, index) -> new BlockRow(
-            row.getString("ID"), row.getString("MENU_ID"), row.getInt("SORT_ORDER"), row.getString("TYPE"),
-            row.getString("BODY"), row.getString("FILE_NAME"), row.getString("CONTENT_TYPE"),
-            row.getLong("FILE_SIZE"), row.getString("CREATED_BY"), row.getInt("ALLOW_AI"), row.getInt("IS_OPENED"));
     private final JdbcTemplate jdbc;
+    private final ContentBlockRepository blocks;
+    private final ContentBlockPayloadRepository payloads;
+    private final UploadedCodeCommentRepository comments;
     private final VideoStorage videos;
 
-    public ContentService(JdbcTemplate jdbc, VideoStorage videos) { this.jdbc = jdbc; this.videos = videos; }
+    public ContentService(JdbcTemplate jdbc, ContentBlockRepository blocks, ContentBlockPayloadRepository payloads,
+                          UploadedCodeCommentRepository comments, VideoStorage videos) {
+        this.jdbc = jdbc;
+        this.blocks = blocks;
+        this.payloads = payloads;
+        this.comments = comments;
+        this.videos = videos;
+    }
 
     @Transactional(readOnly = true)
     public List<BlockResponse> list(String menuId) {
@@ -47,11 +56,11 @@ public class ContentService {
 
     @Transactional(readOnly = true)
     public List<BlockResponse> list(String menuId, String userType) {
-        menuId = ContentMenuKey.of(menuId, userType);
-        requireMenu(menuId, false);
-        var blocks = jdbc.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE MENU_ID = ? ORDER BY SORT_ORDER, ID", MAPPER, menuId);
-        var descriptions = blocks.stream().anyMatch(BlockRow::isCode) ? codeDescriptions(menuId) : Map.<String, String>of();
-        return blocks.stream().map(block -> block.response(block.isCode() ? descriptions.get(block.reference()) : null)).toList();
+        String menu = ContentMenuKey.of(menuId, userType);
+        requireMenu(menu, false);
+        var page = blocks.findByMenuIdOrderBySortOrderAscIdAsc(menu);
+        var descriptions = page.stream().anyMatch(ContentBlock::isCode) ? codeDescriptions(menu) : Map.<String, String>of();
+        return page.stream().map(block -> response(block, block.isCode() ? descriptions.get(block.codeReference()) : null)).toList();
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -60,57 +69,42 @@ public class ContentService {
         String body = description == null ? null : validatedBody(description, "code");
         int flag = validatedAllowAi(allowAi);
         requireMenu(menu, true);
-        var existing = jdbc.queryForList("SELECT ID FROM " + TABLE
-                + " WHERE MENU_ID = ? AND TYPE = 'code' AND CAST(" + CODE_REFERENCE + " AS BINARY) = ?", String.class, menu, reference);
+        var existing = blocks.findByMenuIdAndType(menu, "code").stream()
+                .filter(block -> reference.equals(block.codeReference())).findFirst();
         if (body != null) saveCodeDescription(menu, reference, body);
-        if (!existing.isEmpty()) {
-            String blockId = existing.getFirst();
-            jdbc.update("UPDATE " + TABLE + " SET ALLOW_AI = ? WHERE ID = ? AND ALLOW_AI <> ?", flag, blockId, flag);
-            return;
+        if (existing.isPresent()) {
+            existing.get().setAllowAi(flag);
+        } else {
+            var block = new ContentBlock("code", "", admin);
+            block.setFile(reference, null, 0);
+            block.attachTo(menu, nextOrder(menu), "", flag);
+            blocks.save(block);
         }
-        jdbc.update("INSERT INTO " + TABLE
-                        + " (ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CREATED_BY, ALLOW_AI, IS_OPENED) VALUES (?, ?, ?, 'code', '', ?, ?, ?, 1)",
-                UUID.randomUUID().toString(), menu, nextOrder(menu), reference, admin, flag);
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
     public void updateLinkedCodeAllowAi(String reference, Integer allowAi) {
-        int flag = validatedAllowAi(allowAi);
-        jdbc.update("UPDATE " + TABLE + " SET ALLOW_AI = ?"
-                        + " WHERE TYPE = 'code' AND MENU_ID IS NOT NULL AND CAST(" + CODE_REFERENCE + " AS BINARY) = ? AND ALLOW_AI <> ?",
-                flag, reference, flag);
+        blocks.updateLinkedAllowAi(reference, validatedAllowAi(allowAi));
     }
 
     public String codeReference(String id) {
-        var rows = jdbc.queryForList("SELECT " + CODE_REFERENCE + " FROM " + TABLE
-                + " WHERE ID = ? AND TYPE = 'code' AND MENU_ID IS NOT NULL", String.class, id);
-        if (rows.isEmpty()) throw notFound("Code block not found");
-        return rows.getFirst();
+        return blocks.findByIdAndMenuIdIsNotNull(id).filter(ContentBlock::isCode)
+                .map(ContentBlock::codeReference).orElseThrow(() -> notFound("Code block not found"));
     }
 
     @Transactional(rollbackFor = IOException.class)
     public UploadResponse upload(MultipartFile file, String expectedType, String admin) throws IOException {
         var info = ContentFilePolicy.inspect(file);
         if (expectedType != null && !expectedType.equals(info.type())) throw badRequest("Choose a file matching the selected content type");
-        String id = UUID.randomUUID().toString();
+        var block = new ContentBlock(info.type(), "", admin);
+        block.setFile(info.name(), info.contentType(), info.size());
+        String id = blocks.saveAndFlush(block).getId();
         if (info.type().equals("video")) {
-            byte[] reference = videos.store(file);
-            jdbc.update("INSERT INTO " + TABLE
-                            + " (ID, TYPE, BODY, CONTENT, FILE_NAME, CONTENT_TYPE, FILE_SIZE, CREATED_BY) VALUES (?, ?, '', ?, ?, ?, ?, ?)",
-                    id, info.type(), reference, info.name(), info.contentType(), info.size(), admin);
-        } else try (var stream = file.getInputStream()) {
-            jdbc.update(connection -> {
-                PreparedStatement statement = connection.prepareStatement("INSERT INTO " + TABLE
-                        + " (ID, TYPE, BODY, CONTENT, FILE_NAME, CONTENT_TYPE, FILE_SIZE, CREATED_BY) VALUES (?, ?, '', ?, ?, ?, ?, ?)");
-                statement.setString(1, id);
-                statement.setString(2, info.type());
-                statement.setBinaryStream(3, stream, info.size());
-                statement.setString(4, info.name());
-                statement.setString(5, info.contentType());
-                statement.setLong(6, info.size());
-                statement.setString(7, admin);
-                return statement;
-            });
+            payloads.storeData(id, Hibernate.getLobHelper().createBlob(videos.store(file)));
+        } else {
+            try (var stream = file.getInputStream()) {
+                payloads.storeData(id, Hibernate.getLobHelper().createBlob(stream, info.size()));
+            }
         }
         return new UploadResponse("/api/files/" + id, info.type(), info.name(), info.contentType(), info.size());
     }
@@ -122,122 +116,112 @@ public class ContentService {
 
     @Transactional
     public BlockResponse create(String menuId, CreateRequest request, String admin, String userType) {
-        menuId = ContentMenuKey.of(menuId, userType);
+        String menu = ContentMenuKey.of(menuId, userType);
         if (request.type() == null || !TYPES.contains(request.type())) throw badRequest("Choose text, image, video, or file content");
         String body = validatedBody(request.body() == null ? "" : request.body(), request.type());
         int allowAi = validatedAllowAi(request.allowAi());
-        requireMenu(menuId, true);
-        int order = nextOrder(menuId);
-        String id;
+        requireMenu(menu, true);
+        int order = nextOrder(menu);
         if (request.type().equals("text")) {
             if (request.fileUrl() != null) throw badRequest("Text blocks cannot contain a file URL");
-            id = UUID.randomUUID().toString();
-            jdbc.update("INSERT INTO " + TABLE + " (ID, MENU_ID, SORT_ORDER, TYPE, BODY, CREATED_BY, ALLOW_AI) VALUES (?, ?, ?, 'text', ?, ?, ?)",
-                    id, menuId, order, body, admin, allowAi);
-        } else {
-            id = fileId(request.fileUrl());
-            BlockRow upload = pendingUpload(id, admin);
-            if (!upload.type().equals(request.type())) throw badRequest("The uploaded file does not match the block type");
-            jdbc.update("UPDATE " + TABLE + " SET MENU_ID = ?, SORT_ORDER = ?, BODY = ?, ALLOW_AI = ?, IS_OPENED = 1 WHERE ID = ?", menuId, order, body, allowAi, id);
+            var block = new ContentBlock("text", body, admin);
+            block.attachTo(menu, order, body, allowAi);
+            return response(blocks.save(block), null);
         }
-        return publishedBlock(id).response(null);
+        var upload = pendingUpload(fileId(request.fileUrl()), admin);
+        if (!upload.getType().equals(request.type())) throw badRequest("The uploaded file does not match the block type");
+        upload.attachTo(menu, order, body, allowAi);
+        return response(upload, null);
     }
 
     @Transactional
     public BlockResponse update(String id, UpdateRequest patch, String admin) {
         if (patch.allowAi() != null) validatedAllowAi(patch.allowAi());
-        BlockRow block = publishedBlock(id);
-        requireMenu(block.menuId(), true);
-        boolean code = block.isCode();
-        if (code && patch.fileUrl() != null) {
-            throw badRequest("Use Add code to replace a saved source.");
-        }
+        var block = lockPublishedBlock(id);
+        if (block.isCode() && patch.fileUrl() != null) throw badRequest("Use Add code to replace a saved source.");
         if (patch.body() != null) {
-            String body = validatedBody(patch.body(), block.type());
-            if (code) saveCodeDescription(block.menuId(), block.reference(), body);
-            else jdbc.update("UPDATE " + TABLE + " SET BODY = ? WHERE ID = ?", body, id);
+            String body = validatedBody(patch.body(), block.getType());
+            if (block.isCode()) saveCodeDescription(block.getMenuId(), block.codeReference(), body);
+            else block.setBody(body);
         }
-        if (patch.allowAi() != null) {
-            jdbc.update("UPDATE " + TABLE + " SET ALLOW_AI = ? WHERE ID = ?", patch.allowAi(), id);
-        }
+        if (patch.allowAi() != null) block.setAllowAi(patch.allowAi());
         if (patch.sortOrder() != null) {
             if (patch.sortOrder() < 1) throw badRequest("sortOrder must be at least 1");
-            jdbc.update("UPDATE " + TABLE + " SET SORT_ORDER = ? WHERE ID = ?", patch.sortOrder(), id);
+            block.setSortOrder(patch.sortOrder());
         }
         if (patch.fileUrl() != null) {
-            if (block.type().equals("text")) throw badRequest("Text blocks cannot contain a file URL");
+            if (block.getType().equals("text")) throw badRequest("Text blocks cannot contain a file URL");
             String sourceId = fileId(patch.fileUrl());
             if (!sourceId.equals(id)) {
-                BlockRow upload = pendingUpload(sourceId, admin);
-                if (!upload.type().equals(block.type())) throw badRequest("The replacement file does not match the block type");
-                retireVideo(id);
-                jdbc.update("UPDATE " + TABLE + " AS target JOIN " + TABLE + " AS source ON source.ID = ? "
-                        + "SET target.CONTENT = source.CONTENT, target.FILE_NAME = source.FILE_NAME, "
-                        + "target.CONTENT_TYPE = source.CONTENT_TYPE, target.FILE_SIZE = source.FILE_SIZE WHERE target.ID = ?", sourceId, id);
-                jdbc.update("DELETE FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NULL", sourceId);
+                var upload = pendingUpload(sourceId, admin);
+                if (!upload.getType().equals(block.getType())) throw badRequest("The replacement file does not match the block type");
+                retireVideo(block);
+                payloads.copyData(sourceId, id);
+                block.setFile(upload.getFileName(), upload.getContentType(), upload.getFileSize());
+                blocks.delete(upload);
             }
         }
-        BlockRow updated = publishedBlock(id);
-        return updated.response(code ? codeDescriptions(updated.menuId()).get(updated.reference()) : null);
+        return response(block, block.isCode() ? codeDescriptions(block.getMenuId()).get(block.codeReference()) : null);
     }
 
     @Transactional
     public OpenStateResponse setOpened(String id, OpenStateRequest request) {
         Integer opened = request.isOpened();
         if (opened == null || (opened != 0 && opened != 1)) throw badRequest("is_opened must be 0 or 1");
-        var menus = jdbc.queryForList("SELECT MENU_ID FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NOT NULL", String.class, id);
-        if (menus.isEmpty()) throw notFound("Content block not found");
-        String menu = menus.getFirst();
-        requireMenu(menu, true);
-        // Match content-mutation lock ordering, and never expose a pending upload.
-        var states = jdbc.queryForList("SELECT IS_OPENED FROM " + TABLE + " WHERE ID = ? AND MENU_ID = ? FOR UPDATE", Integer.class, id, menu);
-        if (states.isEmpty()) throw notFound("Content block not found");
-        jdbc.update("UPDATE " + TABLE + " SET IS_OPENED = ? WHERE ID = ? AND MENU_ID = ?", opened, id, menu);
+        var block = lockPublishedBlock(id);
+        block.setOpened(opened);
         return new OpenStateResponse(id, opened);
     }
 
     @Transactional
     public void delete(String id) {
-        BlockRow block = publishedBlock(id);
-        requireMenu(block.menuId(), true);
-        retireVideo(id);
-        if (jdbc.update("DELETE FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NOT NULL", id) == 0) throw notFound("Content block not found");
+        var block = lockPublishedBlock(id);
+        retireVideo(block);
         if (block.isCode()) {
-            jdbc.update("DELETE FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = ? AND CAST(" + COMMENT_REFERENCE + " AS BINARY) = ?",
-                    block.menuId(), block.reference());
+            comments.findForPage(block.getMenuId()).stream()
+                    .filter(comment -> comment.getId().source().reference().equals(block.codeReference()))
+                    .findFirst().ifPresent(comments::delete);
         }
+        blocks.delete(block);
+    }
+
+    /** The branch deletion holds the page's menu lock. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void deleteForPage(String menuId) {
+        blocks.flush();
+        payloads.findPageVideoReferences(menuId, VideoStorage.REFERENCE_BYTES).forEach(videos::deleteAfterCommit);
+        blocks.deleteForPage(menuId);
+        comments.deleteForPage(menuId);
     }
 
     @Transactional(readOnly = true)
     public StoredFile file(String id) {
-        var files = jdbc.query("SELECT CONTENT, FILE_NAME, CONTENT_TYPE, TYPE, FILE_SIZE FROM " + TABLE
-                        + " WHERE ID = ? AND MENU_ID IS NOT NULL AND CONTENT IS NOT NULL",
-                (row, index) -> {
-                    byte[] data = row.getBytes("CONTENT");
-                    Resource resource = row.getString("TYPE").equals("video") && VideoStorage.isReference(data)
-                            ? videos.resource(data, row.getLong("FILE_SIZE")) : new ByteArrayResource(data);
-                    return new StoredFile(resource, row.getString("FILE_NAME"), row.getString("CONTENT_TYPE"), row.getString("TYPE"));
-                }, id);
-        if (files.isEmpty()) throw notFound("File not found");
-        return files.getFirst();
+        var file = payloads.findPublishedFile(id).orElseThrow(() -> notFound("File not found"));
+        try (var stream = file.getData().getBinaryStream()) {
+            byte[] bytes = stream.readAllBytes();
+            Resource resource = file.getType().equals("video") && VideoStorage.isReference(bytes)
+                    ? videos.resource(bytes, file.getFileSize()) : new ByteArrayResource(bytes);
+            return new StoredFile(resource, file.getFileName(), file.getContentType(), file.getType());
+        } catch (IOException | SQLException error) {
+            throw new DataRetrievalFailureException("Could not read stored file", error);
+        }
     }
 
-    private BlockRow publishedBlock(String id) {
-        var rows = jdbc.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NOT NULL", MAPPER, id);
-        if (rows.isEmpty()) throw notFound("Content block not found");
-        return rows.getFirst();
+    private ContentBlock lockPublishedBlock(String id) {
+        String menu = blocks.findPublishedMenu(id).orElseThrow(() -> notFound("Content block not found"));
+        requireMenu(menu, true);
+        return blocks.lockPublishedBlock(id, menu).orElseThrow(() -> notFound("Content block not found"));
     }
 
-    private void retireVideo(String id) {
-        // Fetch only small references, never the existing binary video during replacement/deletion.
-        jdbc.query("SELECT CONTENT FROM " + TABLE + " WHERE ID = ? AND TYPE = 'video' AND OCTET_LENGTH(CONTENT) = ? FOR UPDATE",
-                (row, index) -> row.getBytes("CONTENT"), id, VideoStorage.REFERENCE_BYTES).forEach(videos::deleteAfterCommit);
+    private void retireVideo(ContentBlock block) {
+        if (block.getType().equals("video")) {
+            payloads.findVideoReference(block.getId(), VideoStorage.REFERENCE_BYTES).ifPresent(videos::deleteAfterCommit);
+        }
     }
 
-    private BlockRow pendingUpload(String id, String admin) {
-        var rows = jdbc.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NULL AND CREATED_BY = ? FOR UPDATE", MAPPER, id, admin);
-        if (rows.isEmpty()) throw notFound("Upload not found or already attached to a page");
-        return rows.getFirst();
+    private ContentBlock pendingUpload(String id, String admin) {
+        return blocks.lockPendingUpload(id, admin)
+                .orElseThrow(() -> notFound("Upload not found or already attached to a page"));
     }
 
     private void requireMenu(String id, boolean lock) {
@@ -248,28 +232,29 @@ public class ContentService {
     }
 
     private int nextOrder(String menuId) {
-        Integer maximum = jdbc.queryForObject("SELECT COALESCE(MAX(SORT_ORDER), 0) FROM " + TABLE + " WHERE MENU_ID = ?", Integer.class, menuId);
-        return Math.addExact(maximum == null ? 0 : maximum, 1);
+        return Math.addExact(blocks.maximumOrder(menuId), 1);
     }
 
     private Map<String, String> codeDescriptions(String menuId) {
-        return jdbc.query("SELECT " + COMMENT_REFERENCE + " AS SOURCE_REFERENCE, `COMMENT` FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = ?",
-                rows -> {
-                    var descriptions = new HashMap<String, String>();
-                    while (rows.next()) {
-                        String description = rows.getString("COMMENT");
-                        descriptions.put(rows.getString("SOURCE_REFERENCE"), description == null ? "" : description);
-                    }
-                    return descriptions;
-                }, menuId);
+        var descriptions = new HashMap<String, String>();
+        for (var comment : comments.findForPage(menuId)) {
+            String description = comment.getDescription();
+            descriptions.put(comment.getId().source().reference(), description == null ? "" : description);
+        }
+        return descriptions;
     }
 
     private void saveCodeDescription(String menuId, String reference, String description) {
-        var key = CodeSourceKey.fromReference(reference);
-        jdbc.update("""
-                INSERT INTO UPLOADED_CODES_COMMENT (MENU_ID, `PACKAGE`, `CLASS`, `COMMENT`)
-                VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE `COMMENT` = ?
-                """, menuId, key.packageName(), key.className(), description, description);
+        var id = new PageCodeCommentKey(menuId, CodeSourceKey.fromReference(reference));
+        comments.save(new UploadedCodeComment(id, description));
+    }
+
+    private BlockResponse response(ContentBlock block, String description) {
+        String text = block.isCode() ? (description == null ? "" : description) : block.getBody();
+        String url = block.isCode() || block.getFileName() == null ? null : "/api/files/" + block.getId();
+        String fileName = block.isCode() ? block.codeReference() : block.getFileName();
+        return new BlockResponse(block.getId(), ContentMenuKey.menuId(block.getMenuId()), block.getType(), text, url,
+                block.getSortOrder(), fileName, block.getContentType(), block.getFileSize(), block.getAllowAi(), block.getOpened());
     }
 
     private int validatedAllowAi(Integer value) {
@@ -321,23 +306,4 @@ public class ContentService {
         }
     }
     public record StoredFile(Resource resource, String name, String contentType, String type) {}
-    private record BlockRow(String id, String menuId, int sortOrder, String type, String body,
-                            String fileName, String contentType, long fileSize, String createdBy, int allowAi, int isOpened) {
-        boolean isCode() {
-            return type.equals("code");
-        }
-
-        String reference() {
-            return fileName == null ? body : fileName;
-        }
-
-        BlockResponse response(String description) {
-            boolean code = isCode();
-            boolean legacyCode = code && fileName == null;
-            String text = code ? (description == null ? "" : description) : body;
-            return new BlockResponse(id, ContentMenuKey.menuId(menuId), type, text,
-                    code || fileName == null ? null : "/api/files/" + id,
-                    sortOrder, legacyCode ? body : fileName, contentType, fileSize, allowAi, isOpened);
-        }
-    }
 }

@@ -1,30 +1,34 @@
 package esum.escm.guidance_server.codeupload;
 
+import esum.escm.guidance_server.GuidanceJpaTestConfig;
 import esum.escm.guidance_server.content.ContentService;
 import esum.escm.guidance_server.content.VideoStorage;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import javax.sql.DataSource;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.mock;
 
 @EnabledIfEnvironmentVariable(named = "JAVA_CODES_DB_TEST", matches = "true")
 class CodeUploadDatabaseTest {
@@ -33,14 +37,15 @@ class CodeUploadDatabaseTest {
     private static JdbcTemplate jdbc;
     private static CodeUploadService service;
     private static ContentService content;
-    private static TransactionTemplate transaction;
+    private static AnnotationConfigApplicationContext context;
+    @TempDir static Path videoDirectory;
 
     @BeforeAll static void prepareDatabase() throws IOException {
         String url = System.getenv("JAVA_CODES_TEST_JDBC_URL");
         assertNotNull(url, "Provide the isolated MySQL JDBC URL");
-        assertTrue(Pattern.matches("jdbc:mysql://127\\.0\\.0\\.1:[0-9]+/java_codes_test", url),
+        assertTrue(Pattern.matches("jdbc:(mariadb|mysql)://127\\.0\\.0\\.1:[0-9]+/java_codes_test", url),
                 "Use a loopback-only, empty java_codes_test database");
-        var database = new DriverManagerDataSource(url, System.getenv("JAVA_CODES_TEST_USER"),
+        var database = new DriverManagerDataSource(url.replaceFirst("^jdbc:mysql:", "jdbc:mariadb:"), System.getenv("JAVA_CODES_TEST_USER"),
                 System.getenv("JAVA_CODES_TEST_PASSWORD"));
         jdbc = new JdbcTemplate(database);
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()", Integer.class));
@@ -54,7 +59,7 @@ class CodeUploadDatabaseTest {
                 """);
         jdbc.execute("CREATE TABLE PT_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY) ENGINE=InnoDB");
         jdbc.execute("CREATE TABLE MG_OPER_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY) ENGINE=InnoDB");
-        jdbc.execute("INSERT INTO PT_MENU_AMN VALUES ('menu-a'), ('menu-b'), ('menu-legacy'), ('shared-menu')");
+        jdbc.execute("INSERT INTO PT_MENU_AMN VALUES ('menu-a'), ('menu-b'), ('menu-legacy'), ('shared-menu'), ('shared-other')");
         jdbc.execute("INSERT INTO MG_OPER_MENU_AMN VALUES ('menu-a'), ('shared-menu')");
         jdbc.execute("""
                 CREATE TABLE `CONTENT BLOCKS` (
@@ -80,10 +85,18 @@ class CodeUploadDatabaseTest {
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
                 """);
         new ResourceDatabasePopulator(new FileSystemResource("sql/page-code-comments.sql")).execute(database);
-        content = new ContentService(jdbc, mock(VideoStorage.class));
-        service = new CodeUploadService(jdbc, content);
-        transaction = new TransactionTemplate(new DataSourceTransactionManager(database));
-        transaction.setIsolationLevel(TransactionTemplate.ISOLATION_READ_COMMITTED);
+        context = new AnnotationConfigApplicationContext();
+        context.registerBean(DataSource.class, () -> database);
+        context.registerBean(JdbcTemplate.class, () -> jdbc);
+        context.registerBean(VideoStorage.class, () -> new VideoStorage(videoDirectory.toString()));
+        context.register(GuidanceJpaTestConfig.class, ContentService.class, CodeUploadService.class);
+        context.refresh();
+        content = context.getBean(ContentService.class);
+        service = context.getBean(CodeUploadService.class);
+    }
+
+    @AfterAll static void closeContext() {
+        if (context != null) context.close();
     }
 
     @Test void savesExactSourceWithLongImportsAndPublishesItsReferenceOnlyOnTheUploadingPage() {
@@ -124,11 +137,11 @@ class CodeUploadDatabaseTest {
         assertEquals("photo.png", blocks.get(1).fileName());
         assertEquals("Image description", blocks.get(1).body());
 
-        var edited = transaction.execute(status -> content.update(code.id(), new ContentService.UpdateRequest("Updated\nnotes", null, null), "admin"));
+        var edited = content.update(code.id(), new ContentService.UpdateRequest("Updated\nnotes", null, null), "admin");
         assertEquals("Updated\nnotes", edited.body());
         assertEquals(code.fileName(), edited.fileName());
         assertEquals("legacy source", service.get(code.id()).code());
-        var cleared = transaction.execute(status -> content.update(code.id(), new ContentService.UpdateRequest("", null, null), "admin"));
+        var cleared = content.update(code.id(), new ContentService.UpdateRequest("", null, null), "admin");
         assertEquals("", cleared.body());
         assertEquals("", content.list("menu-legacy").getFirst().body());
         assertEquals("Existing code description", jdbc.queryForObject("SELECT BODY FROM `CONTENT BLOCKS` WHERE ID = ?", String.class, code.id()));
@@ -137,21 +150,28 @@ class CodeUploadDatabaseTest {
     @Test void editsAndDeletesOnlyTheCommentForTheSelectedPage() {
         var ordinary = new CodeUploadRequest(null, "", "shared.v1.js", null,
                 "console.log(1);", "javascript", "Ordinary description", 1);
-        var operator = new CodeUploadRequest(null, "", "shared.v1.js", null,
+        var operator = new CodeUploadRequest(null, "", "Shared.v1.js", null,
                 "console.log(1);", "javascript", "Operator description", 1);
+        var other = new CodeUploadRequest(null, "", "shared.v1.js", null,
+                "console.log(1);", "javascript", "Other page description", 1);
         assertEquals(HttpStatus.CREATED, create("shared-menu", null, ordinary).status());
         var conflict = create("shared-menu", "99", operator);
         assertEquals(HttpStatus.CONFLICT, conflict.status());
         assertEquals(HttpStatus.NO_CONTENT, replace("shared-menu", "99", operator, quote(conflict.revision())).status());
+        var otherConflict = create("shared-other", null, other);
+        assertEquals(HttpStatus.CONFLICT, otherConflict.status());
+        assertEquals(HttpStatus.NO_CONTENT, replace("shared-other", null, other, quote(otherConflict.revision())).status());
         var ordinaryBlock = content.list("shared-menu").getFirst();
         var operatorBlock = content.list("shared-menu", "99").getFirst();
         assertEquals("Ordinary description", ordinaryBlock.body());
         assertEquals("Operator description", operatorBlock.body());
+        assertEquals(ordinaryBlock.fileName(), operatorBlock.fileName());
 
         var edit = new ContentService.UpdateRequest("Edited description", null, null);
-        var saved = transaction.execute(status -> content.update(ordinaryBlock.id(), edit, "admin"));
+        var saved = content.update(ordinaryBlock.id(), edit, "admin");
         assertEquals("Edited description", saved.body());
         assertEquals("Edited description", content.list("shared-menu").getFirst().body());
+        assertEquals("Other page description", content.list("shared-other").getFirst().body());
         assertEquals("Operator description", content.list("shared-menu", "99").getFirst().body());
         assertEquals(ordinary.code(), service.get(operatorBlock.id()).code());
         assertEquals("Edited description", jdbc.queryForObject("""
@@ -159,10 +179,54 @@ class CodeUploadDatabaseTest {
                 WHERE MENU_ID = 'shared-menu' AND `PACKAGE` = '' AND `CLASS` = 'shared.v1.js'
                 """, String.class));
 
-        transaction.executeWithoutResult(status -> content.delete(ordinaryBlock.id()));
+        content.delete(ordinaryBlock.id());
         assertTrue(content.list("shared-menu").isEmpty());
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = 'shared-menu'", Integer.class));
+        assertEquals("Other page description", content.list("shared-other").getFirst().body());
         assertEquals("Operator description", content.list("shared-menu", "99").getFirst().body());
+    }
+
+    @Test void replacesAnAttachedFileAndPreservesItsDescriptionAndFoldedState() throws IOException {
+        var upload = content.upload(new MockMultipartFile("file", "original.txt", "text/plain", new byte[]{1, 2}), "file", "admin");
+        var request = new ContentService.CreateRequest("file", "File description", upload.url(), null, null, null);
+        assertEquals(HttpStatus.NOT_FOUND,
+                assertThrows(ResponseStatusException.class, () -> content.create("menu-b", request, "other")).getStatusCode());
+        var block = content.create("menu-b", request, "admin");
+        assertArrayEquals(new byte[]{1, 2}, fileBytes(block.id()));
+        content.setOpened(block.id(), new ContentService.OpenStateRequest(0));
+
+        var replacement = content.upload(new MockMultipartFile("file", "replacement.txt", "text/plain", new byte[]{3, 4, 5}),
+                "file", "admin");
+        var updated = content.update(block.id(), new ContentService.UpdateRequest(null, replacement.url(), null), "admin");
+        assertEquals(block.id(), updated.id());
+        assertEquals("File description", updated.body());
+        assertEquals(0, updated.isOpened());
+        assertEquals("replacement.txt", content.file(block.id()).name());
+        assertArrayEquals(new byte[]{3, 4, 5}, fileBytes(block.id()));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM `CONTENT BLOCKS` WHERE ID = ?", Integer.class,
+                replacement.url().substring("/api/files/".length())));
+        content.delete(block.id());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ResponseStatusException.class, () -> content.file(block.id())).getStatusCode());
+    }
+
+    @Test void readsDiskVideoAndRemovesItAfterDeletingTheBlock() throws IOException {
+        byte[] video = HexFormat.of().parseHex("000000186674797069736f6d00000000");
+        var upload = content.upload(new MockMultipartFile("file", "clip.mp4", "video/mp4", video), "video", "admin");
+        var request = new ContentService.CreateRequest("video", "Caption", upload.url(), null, null, null);
+        var block = content.create("menu-b", request, "admin");
+        assertEquals(VideoStorage.REFERENCE_BYTES, jdbc.queryForObject(
+                "SELECT OCTET_LENGTH(CONTENT) FROM `CONTENT BLOCKS` WHERE ID = ?", Integer.class, block.id()));
+        assertArrayEquals(video, fileBytes(block.id()));
+        content.delete(block.id());
+        try (var files = Files.list(videoDirectory)) {
+            assertEquals(0, files.count());
+        }
+    }
+
+    private byte[] fileBytes(String id) throws IOException {
+        try (var stream = content.file(id).resource().getInputStream()) {
+            return stream.readAllBytes();
+        }
     }
 
     @Test void rollsBackSourceWhenAttachingToAnUnknownMenu() {
@@ -208,11 +272,11 @@ class CodeUploadDatabaseTest {
     }
 
     private CodeUploadService.Result create(String menu, String userType, CodeUploadRequest source) {
-        return transaction.execute(status -> service.create(menu, userType, "admin", source));
+        return service.create(menu, userType, "admin", source);
     }
 
     private CodeUploadService.Result replace(String menu, String userType, CodeUploadRequest source, String token) {
-        return transaction.execute(status -> service.replace(menu, userType, "admin", source, token));
+        return service.replace(menu, userType, "admin", source, token);
     }
 
     private static CodeUploadRequest python(String code, int allowAi) {

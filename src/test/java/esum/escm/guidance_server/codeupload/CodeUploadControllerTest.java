@@ -2,13 +2,17 @@ package esum.escm.guidance_server.codeupload;
 
 import esum.escm.guidance_server.content.ContentAdminClient;
 import esum.escm.guidance_server.content.ContentService;
+import esum.escm.guidance_server.entities.JavaCode;
+import esum.escm.guidance_server.repositories.JavaCodeRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.web.server.ResponseStatusException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -27,7 +31,7 @@ class CodeUploadControllerTest {
             """;
     private final ContentAdminClient auth = mock(ContentAdminClient.class);
     private final ContentService blocks = mock(ContentService.class);
-    private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
+    private final JavaCodeRepository sources = mock(JavaCodeRepository.class);
     private MockMvc mvc;
 
     @BeforeEach void setup() {
@@ -35,14 +39,21 @@ class CodeUploadControllerTest {
         when(auth.requireAdmin("Bearer expired")).thenThrow(new ResponseStatusException(HttpStatus.UNAUTHORIZED));
         when(auth.requireAdmin("Bearer reader")).thenThrow(new ResponseStatusException(HttpStatus.FORBIDDEN));
         when(auth.requireAdmin(ADMIN)).thenReturn("admin");
-        mvc = MockMvcBuilders.standaloneSetup(new CodeUploadController(new CodeUploadService(jdbc, blocks), auth)).build();
+        var transactions = mock(PlatformTransactionManager.class);
+        when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        mvc = MockMvcBuilders.standaloneSetup(new CodeUploadController(new CodeUploadService(sources, blocks, transactions), auth)).build();
     }
 
     @Test void bindsSnakeCaseFieldsAndKeepsSourceWhitespace() throws Exception {
         mvc.perform(post(PATH).param("usrTpc", "99").header("Authorization", ADMIN).contentType(MediaType.APPLICATION_JSON).content(JSON))
                 .andExpect(status().isCreated());
-        verify(jdbc).update(contains("`CLASS_TYPE`, `PACKAGE`, `CLASS_NAME`, `IMPORTS`, `CODE`, `LANGUAGE_NAME`"),
-                eq("abstract_class"), eq("org.example"), eq("Upload"), eq("import java.util.List;"), eq("  // fixture\n"), eq("java"));
+        var saved = ArgumentCaptor.forClass(JavaCode.class);
+        verify(sources).saveAndFlush(saved.capture());
+        assertEquals(new CodeSourceKey("org.example", "Upload"), saved.getValue().getId());
+        assertEquals("abstract_class", saved.getValue().getClassType());
+        assertEquals("import java.util.List;", saved.getValue().getImports());
+        assertEquals("  // fixture\n", saved.getValue().getCode());
+        assertEquals("java", saved.getValue().getLanguageName());
         verify(blocks).attachCode("01001001", "99", "org.example.Upload", "Document-specific notes", 1, "admin");
     }
 
@@ -54,7 +65,7 @@ class CodeUploadControllerTest {
                 .andExpect(status().isForbidden());
         mvc.perform(put(PATH).header("Authorization", "Bearer reader").contentType(MediaType.APPLICATION_JSON).content(JSON))
                 .andExpect(status().isForbidden());
-        verifyNoInteractions(jdbc, blocks);
+        verifyNoInteractions(sources, blocks);
     }
 
     @Test void rejectsMissingLanguageAndUnconfirmedReplacement() throws Exception {
@@ -65,7 +76,7 @@ class CodeUploadControllerTest {
                 .andExpect(status().isPreconditionRequired());
         mvc.perform(put(PATH).header("Authorization", ADMIN).header("If-Match", "*")
                         .contentType(MediaType.APPLICATION_JSON).content(JSON)).andExpect(status().isBadRequest());
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(sources);
     }
 
     @Test void includesTheCurrentRevisionInConflictResponses() throws Exception {
@@ -101,7 +112,7 @@ class CodeUploadControllerTest {
     @Test void rejectsInvalidStoredReference() throws Exception {
         when(blocks.codeReference("bad-block")).thenReturn("invalid");
         mvc.perform(get("/api/blocks/bad-block/code")).andExpect(status().isNotFound());
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(sources);
     }
 
     @Test void limitsUtf8SourceBytesAndUnicodeMetadata() {
