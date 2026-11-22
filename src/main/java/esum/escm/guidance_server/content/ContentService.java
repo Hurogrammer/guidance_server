@@ -50,19 +50,30 @@ public class ContentService {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
-    public void attachCode(String menuId, String userType, String reference, String description, String admin) {
+    public void attachCode(String menuId, String userType, String reference, String description, Integer allowAi, String admin) {
         String menu = ContentMenuKey.of(menuId, userType);
         String body = description == null ? null : validatedBody(description, "code");
+        int flag = validatedAllowAi(allowAi);
         requireMenu(menu, true);
         var existing = jdbc.queryForList("SELECT ID FROM " + TABLE
                 + " WHERE MENU_ID = ? AND TYPE = 'code' AND CAST(" + CODE_REFERENCE + " AS BINARY) = ?", String.class, menu, reference);
         if (!existing.isEmpty()) {
-            if (body != null) updateCodeDescription(existing.getFirst(), body);
+            String blockId = existing.getFirst();
+            if (body != null) updateCodeDescription(blockId, body);
+            jdbc.update("UPDATE " + TABLE + " SET ALLOW_AI = ? WHERE ID = ? AND ALLOW_AI <> ?", flag, blockId, flag);
             return;
         }
         jdbc.update("INSERT INTO " + TABLE
-                        + " (ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CREATED_BY, ALLOW_AI, IS_OPENED) VALUES (?, ?, ?, 'code', ?, ?, ?, 0, 1)",
-                UUID.randomUUID().toString(), menu, nextOrder(menu), body == null ? "" : body, reference, admin);
+                        + " (ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CREATED_BY, ALLOW_AI, IS_OPENED) VALUES (?, ?, ?, 'code', ?, ?, ?, ?, 1)",
+                UUID.randomUUID().toString(), menu, nextOrder(menu), body == null ? "" : body, reference, admin, flag);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void updateLinkedCodeAllowAi(String reference, Integer allowAi) {
+        int flag = validatedAllowAi(allowAi);
+        jdbc.update("UPDATE " + TABLE + " SET ALLOW_AI = ?"
+                        + " WHERE TYPE = 'code' AND MENU_ID IS NOT NULL AND CAST(" + CODE_REFERENCE + " AS BINARY) = ? AND ALLOW_AI <> ?",
+                flag, reference, flag);
     }
 
     public String codeReference(String id) {

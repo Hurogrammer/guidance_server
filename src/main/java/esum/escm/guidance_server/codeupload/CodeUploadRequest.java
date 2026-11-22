@@ -16,7 +16,8 @@ public record CodeUploadRequest(
         String imports,
         String code,
         @JsonProperty("language_name") String languageName,
-        String description) {
+        String description,
+        @JsonProperty("allow_ai") Integer allowAi) {
     private static final Set<String> JAVA_TYPES = Set.of(
             "class", "abstract_class", "interface", "enum", "record", "annotation_interface");
     private static final String JAVA_IDENTIFIER = "\\p{javaJavaIdentifierStart}\\p{javaJavaIdentifierPart}*";
@@ -51,7 +52,7 @@ public record CodeUploadRequest(
         } else if (classType != null || !packageName.isEmpty() || imports != null) {
             throw invalid("Package, imports and class type apply only to Java source.");
         }
-        return new CodeUploadRequest(classType, packageName, name, imports, code, language, description);
+        return new CodeUploadRequest(classType, packageName, name, imports, code, language, description, allowAi);
     }
 
     private static void checkMetadata(String value, String field, int limit) {

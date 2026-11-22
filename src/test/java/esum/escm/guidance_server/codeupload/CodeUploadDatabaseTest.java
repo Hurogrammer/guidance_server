@@ -81,7 +81,7 @@ class CodeUploadDatabaseTest {
 
     @Test void savesExactSourceAndPublishesItsReferenceOnlyOnTheUploadingPage() {
         var source = new CodeUploadRequest("record", "org.예제", "RecordName", "import java.util.List;",
-                "\ufeffpackage org.예제;\r\n\t// A 🚀\r\nrecord RecordName() {}\r\n", " Java ", "Example record\nfor this page");
+                "\ufeffpackage org.예제;\r\n\t// A 🚀\r\nrecord RecordName() {}\r\n", " Java ", "Example record\nfor this page", 0);
         var saved = create("menu-a", null, source);
         assertEquals(HttpStatus.CREATED, saved.status());
         var row = jdbc.queryForMap("SELECT * FROM `JAVA_CODES` WHERE BINARY `PACKAGE`=? AND BINARY `CLASS_NAME`=?",
@@ -96,6 +96,7 @@ class CodeUploadDatabaseTest {
         assertEquals("code", block.type());
         assertEquals("org.예제.RecordName", block.fileName());
         assertEquals(source.description(), block.body());
+        assertEquals(0, block.allowAi());
         assertNull(block.fileUrl());
         assertEquals(source.code(), service.get(block.id()).code());
         assertTrue(content.list("menu-b").stream().noneMatch(item -> block.fileName().equals(item.fileName())));
@@ -118,7 +119,7 @@ class CodeUploadDatabaseTest {
     }
 
     @Test void rollsBackSourceWhenAttachingToAnUnknownMenu() {
-        var source = new CodeUploadRequest(null, "", "rollback.py", null, "print(1)", "Python", null);
+        var source = new CodeUploadRequest(null, "", "rollback.py", null, "print(1)", "Python", null, null);
         var error = assertThrows(ResponseStatusException.class, () -> create("missing", null, source));
         assertEquals(HttpStatus.NOT_FOUND, error.getStatusCode());
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM `JAVA_CODES` WHERE `CLASS_NAME`='rollback.py'", Integer.class));
@@ -126,7 +127,7 @@ class CodeUploadDatabaseTest {
     }
 
     @Test void concurrentInsertCreatesOneRowAndStaleConfirmDoesNotReplaceIt() throws Exception {
-        var initial = new CodeUploadRequest(null, "", "script.py", null, "one", "Python", "Operator notes");
+        var initial = new CodeUploadRequest(null, "", "script.py", null, "one", "Python", "Operator notes", 1);
         var start = new CountDownLatch(1);
         try (var pool = Executors.newFixedThreadPool(2)) {
             var a = pool.submit(() -> { start.await(); return create("menu-a", "99", initial); });
@@ -136,22 +137,26 @@ class CodeUploadDatabaseTest {
             assertEquals(1, results.stream().filter(row -> row.status() == HttpStatus.CREATED).count());
             var conflict = results.stream().filter(row -> row.status() == HttpStatus.CONFLICT).findFirst().orElseThrow();
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", Integer.class));
+            assertEquals(1, content.list("menu-a", "99").getFirst().allowAi());
             String confirmed = quote(conflict.revision());
-            assertEquals(HttpStatus.NO_CONTENT, replace("menu-a", "99", python("two"), confirmed).status());
-            var stale = replace("menu-b", null, python("three"), confirmed);
+            assertEquals(HttpStatus.NO_CONTENT, replace("menu-a", "99", python("two", 1), confirmed).status());
+            var stale = replace("menu-b", null, python("세", 0), confirmed);
             assertEquals(HttpStatus.PRECONDITION_FAILED, stale.status());
             assertNotEquals(conflict.revision(), stale.revision());
             assertEquals("two", jdbc.queryForObject("SELECT `CODE` FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", String.class));
-            var replaced = replace("menu-b", null, python("three"), quote(stale.revision()));
+            assertEquals(1, content.list("menu-a", "99").getFirst().allowAi());
+            var replaced = replace("menu-b", null, python("세", 0), quote(stale.revision()));
             assertEquals(HttpStatus.NO_CONTENT, replaced.status());
             var operator = content.list("menu-a", "99");
             assertEquals(1, operator.size());
             assertEquals(".script.py", operator.getFirst().fileName());
             assertEquals("Operator notes", operator.getFirst().body());
-            assertEquals("three", service.get(operator.getFirst().id()).code());
+            assertEquals("세", service.get(operator.getFirst().id()).code());
+            assertEquals(0, operator.getFirst().allowAi());
             assertEquals(".script.py", content.list("menu-b").getFirst().fileName());
             assertEquals("", content.list("menu-b").getFirst().body());
-            assertEquals("three", jdbc.queryForObject("SELECT `CODE` FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", String.class));
+            assertEquals(0, content.list("menu-b").getFirst().allowAi());
+            assertEquals("세", jdbc.queryForObject("SELECT `CODE` FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", String.class));
         }
     }
 
@@ -163,8 +168,8 @@ class CodeUploadDatabaseTest {
         return transaction.execute(status -> service.replace(menu, userType, "admin", source, token));
     }
 
-    private static CodeUploadRequest python(String code) {
-        return new CodeUploadRequest(null, "", "script.py", null, code, "Python", null);
+    private static CodeUploadRequest python(String code, int allowAi) {
+        return new CodeUploadRequest(null, "", "script.py", null, code, "Python", null, allowAi);
     }
 
     private static String quote(String revision) {
