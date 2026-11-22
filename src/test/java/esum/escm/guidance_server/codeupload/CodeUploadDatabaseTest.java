@@ -48,7 +48,7 @@ class CodeUploadDatabaseTest {
                 CREATE TABLE `JAVA_CODES` (
                   `CLASS_TYPE` VARCHAR(2000), `PACKAGE` VARCHAR(200) NOT NULL,
                   `CLASS_NAME` VARCHAR(200) NOT NULL, `CODE` LONGTEXT NOT NULL,
-                  `IMPORTS` VARCHAR(2000), `LANGUAGE_NAME` VARCHAR(2000) NOT NULL,
+                  `IMPORTS` LONGTEXT, `LANGUAGE_NAME` VARCHAR(2000) NOT NULL,
                   PRIMARY KEY (`PACKAGE`, `CLASS_NAME`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
                 """);
@@ -79,9 +79,11 @@ class CodeUploadDatabaseTest {
         transaction.setIsolationLevel(TransactionTemplate.ISOLATION_READ_COMMITTED);
     }
 
-    @Test void savesExactSourceAndPublishesItsReferenceOnlyOnTheUploadingPage() {
-        var source = new CodeUploadRequest("record", "org.예제", "RecordName", "import java.util.List;",
-                "\ufeffpackage org.예제;\r\n\t// A 🚀\r\nrecord RecordName() {}\r\n", " Java ", "Example record\nfor this page", 0);
+    @Test void savesExactSourceWithLongImportsAndPublishesItsReferenceOnlyOnTheUploadingPage() {
+        String imports = "import java.util.List;\n".repeat(100).stripTrailing();
+        var source = new CodeUploadRequest("record", "org.예제", "RecordName", imports,
+                "\ufeffpackage org.예제;\r\n" + imports.replace("\n", "\r\n") + "\r\n\t// A 🚀\r\nrecord RecordName() {}\r\n",
+                " Java ", "Example record\nfor this page", 0);
         var saved = create("menu-a", null, source);
         assertEquals(HttpStatus.CREATED, saved.status());
         var row = jdbc.queryForMap("SELECT * FROM `JAVA_CODES` WHERE BINARY `PACKAGE`=? AND BINARY `CLASS_NAME`=?",

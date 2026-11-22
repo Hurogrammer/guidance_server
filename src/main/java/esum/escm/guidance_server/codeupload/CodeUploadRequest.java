@@ -37,12 +37,12 @@ public record CodeUploadRequest(
         if (code.length() > 1_000_000 || code.getBytes(StandardCharsets.UTF_8).length > 1_000_000) {
             throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, "Source code must be 1 MB or smaller.");
         }
-        if (!StandardCharsets.UTF_8.newEncoder().canEncode(code)) throw invalid("Source code must be valid UTF-8.");
+        checkUtf8(code, "Source code");
         checkMetadata(language, "Language name", 2000);
         checkMetadata(name, "Source name", 200);
         checkMetadata(packageName, "Package", 200);
         checkMetadata(classType, "Class type", 2000);
-        checkMetadata(imports, "Imports", 2000);
+        checkUtf8(imports, "Imports");
 
         if (language.equals("java")) {
             if (classType == null || !JAVA_TYPES.contains(classType)) throw invalid("Choose a valid Java class type.");
@@ -58,7 +58,13 @@ public record CodeUploadRequest(
     private static void checkMetadata(String value, String field, int limit) {
         if (value == null) return;
         if (value.codePointCount(0, value.length()) > limit) throw invalid(field + " must be " + limit + " characters or fewer.");
-        if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) throw invalid(field + " must be valid UTF-8.");
+        checkUtf8(value, field);
+    }
+
+    private static void checkUtf8(String value, String field) {
+        if (value != null && !StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+            throw invalid(field + " must be valid UTF-8.");
+        }
     }
 
     private static ResponseStatusException invalid(String message) {
