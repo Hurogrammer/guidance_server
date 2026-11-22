@@ -64,6 +64,7 @@ public class MenuDeletionService {
             jdbc.query("SELECT CONTENT FROM `CONTENT BLOCKS` WHERE MENU_ID = ? AND TYPE = 'video' AND OCTET_LENGTH(CONTENT) = ? FOR UPDATE",
                     (row, index) -> row.getBytes("CONTENT"), menu.id(), VideoStorage.REFERENCE_BYTES).forEach(videos::deleteAfterCommit);
             jdbc.update("DELETE FROM `CONTENT BLOCKS` WHERE MENU_ID = ?", menu.id());
+            jdbc.update("DELETE FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = ?", menu.id());
         }
         for (int i = branch.size() - 1; i >= 0; i--) {
             if (jdbc.update("DELETE FROM PT_MENU_AMN WHERE MENU_ID = ?", branch.get(i).id()) != 1) {

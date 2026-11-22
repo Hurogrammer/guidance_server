@@ -54,8 +54,8 @@ class CodeUploadDatabaseTest {
                 """);
         jdbc.execute("CREATE TABLE PT_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY) ENGINE=InnoDB");
         jdbc.execute("CREATE TABLE MG_OPER_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY) ENGINE=InnoDB");
-        jdbc.execute("INSERT INTO PT_MENU_AMN VALUES ('menu-a'), ('menu-b'), ('menu-legacy')");
-        jdbc.execute("INSERT INTO MG_OPER_MENU_AMN VALUES ('menu-a')");
+        jdbc.execute("INSERT INTO PT_MENU_AMN VALUES ('menu-a'), ('menu-b'), ('menu-legacy'), ('shared-menu')");
+        jdbc.execute("INSERT INTO MG_OPER_MENU_AMN VALUES ('menu-a'), ('shared-menu')");
         jdbc.execute("""
                 CREATE TABLE `CONTENT BLOCKS` (
                     ID VARCHAR(36) PRIMARY KEY, MENU_ID VARCHAR(20), SORT_ORDER INT NOT NULL, TYPE VARCHAR(10) NOT NULL,
@@ -73,6 +73,13 @@ class CodeUploadDatabaseTest {
                 LEGACY_PACKAGE + "." + LEGACY_CLASS);
         jdbc.update("INSERT INTO `CONTENT BLOCKS` (ID, MENU_ID, SORT_ORDER, TYPE, FILE_NAME, BODY, CREATED_BY) VALUES ('legacy-image', 'menu-legacy', 2, 'image', 'photo.png', 'Image description', 'admin')");
         new ResourceDatabasePopulator(new FileSystemResource("sql/code-block-descriptions.sql")).execute(database);
+        jdbc.update("UPDATE `CONTENT BLOCKS` SET BODY = 'Existing code description' WHERE ID = 'legacy-code'");
+        jdbc.execute("""
+                CREATE TABLE UPLOADED_CODES_COMMENT (
+                    `PACKAGE` VARCHAR(200), `CLASS` VARCHAR(200), MENU_ID INT, `COMMENT` LONGTEXT
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+                """);
+        new ResourceDatabasePopulator(new FileSystemResource("sql/page-code-comments.sql")).execute(database);
         content = new ContentService(jdbc, mock(VideoStorage.class));
         service = new CodeUploadService(jdbc, content);
         transaction = new TransactionTemplate(new DataSourceTransactionManager(database));
@@ -98,6 +105,7 @@ class CodeUploadDatabaseTest {
         assertEquals("code", block.type());
         assertEquals("org.예제.RecordName", block.fileName());
         assertEquals(source.description(), block.body());
+        assertEquals("", jdbc.queryForObject("SELECT BODY FROM `CONTENT BLOCKS` WHERE ID = ?", String.class, block.id()));
         assertEquals(0, block.allowAi());
         assertNull(block.fileUrl());
         assertEquals(source.code(), service.get(block.id()).code());
@@ -109,7 +117,9 @@ class CodeUploadDatabaseTest {
         var blocks = content.list("menu-legacy");
         var code = blocks.getFirst();
         assertEquals(LEGACY_PACKAGE + "." + LEGACY_CLASS, code.fileName());
-        assertEquals("", code.body());
+        assertEquals("Existing code description", code.body());
+        assertEquals("Existing code description", jdbc.queryForObject(
+                "SELECT `COMMENT` FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = 'menu-legacy'", String.class));
         assertEquals(code.fileName(), jdbc.queryForObject("SELECT FILE_NAME FROM `CONTENT BLOCKS` WHERE ID='legacy-code'", String.class));
         assertEquals("photo.png", blocks.get(1).fileName());
         assertEquals("Image description", blocks.get(1).body());
@@ -118,6 +128,41 @@ class CodeUploadDatabaseTest {
         assertEquals("Updated\nnotes", edited.body());
         assertEquals(code.fileName(), edited.fileName());
         assertEquals("legacy source", service.get(code.id()).code());
+        var cleared = transaction.execute(status -> content.update(code.id(), new ContentService.UpdateRequest("", null, null), "admin"));
+        assertEquals("", cleared.body());
+        assertEquals("", content.list("menu-legacy").getFirst().body());
+        assertEquals("Existing code description", jdbc.queryForObject("SELECT BODY FROM `CONTENT BLOCKS` WHERE ID = ?", String.class, code.id()));
+    }
+
+    @Test void editsAndDeletesOnlyTheCommentForTheSelectedPage() {
+        var ordinary = new CodeUploadRequest(null, "", "shared.v1.js", null,
+                "console.log(1);", "javascript", "Ordinary description", 1);
+        var operator = new CodeUploadRequest(null, "", "shared.v1.js", null,
+                "console.log(1);", "javascript", "Operator description", 1);
+        assertEquals(HttpStatus.CREATED, create("shared-menu", null, ordinary).status());
+        var conflict = create("shared-menu", "99", operator);
+        assertEquals(HttpStatus.CONFLICT, conflict.status());
+        assertEquals(HttpStatus.NO_CONTENT, replace("shared-menu", "99", operator, quote(conflict.revision())).status());
+        var ordinaryBlock = content.list("shared-menu").getFirst();
+        var operatorBlock = content.list("shared-menu", "99").getFirst();
+        assertEquals("Ordinary description", ordinaryBlock.body());
+        assertEquals("Operator description", operatorBlock.body());
+
+        var edit = new ContentService.UpdateRequest("Edited description", null, null);
+        var saved = transaction.execute(status -> content.update(ordinaryBlock.id(), edit, "admin"));
+        assertEquals("Edited description", saved.body());
+        assertEquals("Edited description", content.list("shared-menu").getFirst().body());
+        assertEquals("Operator description", content.list("shared-menu", "99").getFirst().body());
+        assertEquals(ordinary.code(), service.get(operatorBlock.id()).code());
+        assertEquals("Edited description", jdbc.queryForObject("""
+                SELECT `COMMENT` FROM UPLOADED_CODES_COMMENT
+                WHERE MENU_ID = 'shared-menu' AND `PACKAGE` = '' AND `CLASS` = 'shared.v1.js'
+                """, String.class));
+
+        transaction.executeWithoutResult(status -> content.delete(ordinaryBlock.id()));
+        assertTrue(content.list("shared-menu").isEmpty());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = 'shared-menu'", Integer.class));
+        assertEquals("Operator description", content.list("shared-menu", "99").getFirst().body());
     }
 
     @Test void rollsBackSourceWhenAttachingToAnUnknownMenu() {

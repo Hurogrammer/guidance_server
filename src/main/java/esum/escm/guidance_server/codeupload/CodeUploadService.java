@@ -43,20 +43,17 @@ public class CodeUploadService {
 
     @Transactional(readOnly = true)
     public Source get(String blockId) {
-        String reference = content.codeReference(blockId);
-        // An empty package is encoded with a leading dot, including for filenames with extensions.
-        int separator = reference.startsWith(".") ? 0 : reference.lastIndexOf('.');
-        if (separator < 0 || separator == reference.length() - 1) throw sourceNotFound();
+        var key = CodeSourceKey.fromReference(content.codeReference(blockId));
         return jdbc.query(SELECT_SOURCE, (row, index) -> new Source(row.getString("PACKAGE"),
                         row.getString("CLASS_NAME"), row.getString("CLASS_TYPE"), row.getString("LANGUAGE_NAME"), row.getString("CODE")),
-                reference.substring(0, separator), reference.substring(separator + 1))
+                key.packageName(), key.className())
                 .stream().findFirst().orElseThrow(CodeUploadService::sourceNotFound);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result create(String menuId, String userType, String admin, CodeUploadRequest request) {
         var source = request.validated();
-        var key = new SourceKey(source.packageName(), source.className());
+        var key = new CodeSourceKey(source.packageName(), source.className());
         try {
             jdbc.update(INSERT, source.classType(), key.packageName(), key.className(),
                     source.imports(), source.code(), source.languageName());
@@ -73,7 +70,7 @@ public class CodeUploadService {
         if (ifMatch == null) throw new ResponseStatusException(HttpStatus.PRECONDITION_REQUIRED, "Confirm the replacement first.");
         if (!IF_MATCH.matcher(ifMatch).matches()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid code revision.");
         var source = request.validated();
-        var revision = findRevision(new SourceKey(source.packageName(), source.className()), true);
+        var revision = findRevision(new CodeSourceKey(source.packageName(), source.className()), true);
         if (revision.isEmpty()) return new Result(HttpStatus.PRECONDITION_FAILED, null);
         var existing = revision.get();
         String current = existing.token();
@@ -88,10 +85,10 @@ public class CodeUploadService {
         return new Result(HttpStatus.NO_CONTENT, null);
     }
 
-    private Optional<SourceRevision> findRevision(SourceKey key, boolean lock) {
+    private Optional<SourceRevision> findRevision(CodeSourceKey key, boolean lock) {
         String sql = lock ? SELECT_REVISION + " FOR UPDATE" : SELECT_REVISION;
         return jdbc.query(sql, (row, index) -> new SourceRevision(
-                        new SourceKey(row.getString("PACKAGE"), row.getString("CLASS_NAME")), row.getLong("CODE_REVISION")),
+                        new CodeSourceKey(row.getString("PACKAGE"), row.getString("CLASS_NAME")), row.getLong("CODE_REVISION")),
                 key.packageName(), key.className()).stream().findFirst();
     }
 
@@ -99,11 +96,7 @@ public class CodeUploadService {
         return new ResponseStatusException(HttpStatus.NOT_FOUND, "Source code not found.");
     }
 
-    private record SourceKey(String packageName, String className) {
-        String reference() { return packageName + "." + className; }
-    }
-
-    private record SourceRevision(SourceKey key, long revision) {
+    private record SourceRevision(CodeSourceKey key, long revision) {
         String token() {
             String value = HEX.formatHex(key.packageName().getBytes(StandardCharsets.UTF_8)) + ':'
                     + HEX.formatHex(key.className().getBytes(StandardCharsets.UTF_8)) + ':' + revision;

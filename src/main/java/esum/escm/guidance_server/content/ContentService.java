@@ -1,6 +1,7 @@
 package esum.escm.guidance_server.content;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import esum.escm.guidance_server.codeupload.CodeSourceKey;
 import org.springframework.http.HttpStatus;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
@@ -15,7 +16,9 @@ import org.springframework.web.server.ResponseStatusException;
 import java.io.IOException;
 import java.net.URI;
 import java.sql.PreparedStatement;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -24,6 +27,7 @@ import java.util.regex.Pattern;
 public class ContentService {
     private static final String TABLE = "`CONTENT BLOCKS`";
     private static final String CODE_REFERENCE = "COALESCE(FILE_NAME, BODY)";
+    private static final String COMMENT_REFERENCE = "CONCAT(`PACKAGE`, '.', `CLASS`)";
     private static final String COLUMNS = "ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CONTENT_TYPE, FILE_SIZE, CREATED_BY, ALLOW_AI, IS_OPENED";
     private static final Set<String> TYPES = Set.of("text", "image", "video", "file");
     private static final Pattern FILE_PATH = Pattern.compile("(?:.*/)?api/files/([0-9a-fA-F-]{36})");
@@ -45,8 +49,9 @@ public class ContentService {
     public List<BlockResponse> list(String menuId, String userType) {
         menuId = ContentMenuKey.of(menuId, userType);
         requireMenu(menuId, false);
-        return jdbc.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE MENU_ID = ? ORDER BY SORT_ORDER, ID", MAPPER, menuId)
-                .stream().map(BlockRow::response).toList();
+        var blocks = jdbc.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE MENU_ID = ? ORDER BY SORT_ORDER, ID", MAPPER, menuId);
+        var descriptions = blocks.stream().anyMatch(BlockRow::isCode) ? codeDescriptions(menuId) : Map.<String, String>of();
+        return blocks.stream().map(block -> block.response(block.isCode() ? descriptions.get(block.reference()) : null)).toList();
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -57,15 +62,15 @@ public class ContentService {
         requireMenu(menu, true);
         var existing = jdbc.queryForList("SELECT ID FROM " + TABLE
                 + " WHERE MENU_ID = ? AND TYPE = 'code' AND CAST(" + CODE_REFERENCE + " AS BINARY) = ?", String.class, menu, reference);
+        if (body != null) saveCodeDescription(menu, reference, body);
         if (!existing.isEmpty()) {
             String blockId = existing.getFirst();
-            if (body != null) updateCodeDescription(blockId, body);
             jdbc.update("UPDATE " + TABLE + " SET ALLOW_AI = ? WHERE ID = ? AND ALLOW_AI <> ?", flag, blockId, flag);
             return;
         }
         jdbc.update("INSERT INTO " + TABLE
-                        + " (ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CREATED_BY, ALLOW_AI, IS_OPENED) VALUES (?, ?, ?, 'code', ?, ?, ?, ?, 1)",
-                UUID.randomUUID().toString(), menu, nextOrder(menu), body == null ? "" : body, reference, admin, flag);
+                        + " (ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CREATED_BY, ALLOW_AI, IS_OPENED) VALUES (?, ?, ?, 'code', '', ?, ?, ?, 1)",
+                UUID.randomUUID().toString(), menu, nextOrder(menu), reference, admin, flag);
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -135,7 +140,7 @@ public class ContentService {
             if (!upload.type().equals(request.type())) throw badRequest("The uploaded file does not match the block type");
             jdbc.update("UPDATE " + TABLE + " SET MENU_ID = ?, SORT_ORDER = ?, BODY = ?, ALLOW_AI = ?, IS_OPENED = 1 WHERE ID = ?", menuId, order, body, allowAi, id);
         }
-        return publishedBlock(id).response();
+        return publishedBlock(id).response(null);
     }
 
     @Transactional
@@ -143,13 +148,13 @@ public class ContentService {
         if (patch.allowAi() != null) validatedAllowAi(patch.allowAi());
         BlockRow block = publishedBlock(id);
         requireMenu(block.menuId(), true);
-        boolean code = block.type().equals("code");
+        boolean code = block.isCode();
         if (code && patch.fileUrl() != null) {
             throw badRequest("Use Add code to replace a saved source.");
         }
         if (patch.body() != null) {
             String body = validatedBody(patch.body(), block.type());
-            if (code) updateCodeDescription(id, body);
+            if (code) saveCodeDescription(block.menuId(), block.reference(), body);
             else jdbc.update("UPDATE " + TABLE + " SET BODY = ? WHERE ID = ?", body, id);
         }
         if (patch.allowAi() != null) {
@@ -172,7 +177,8 @@ public class ContentService {
                 jdbc.update("DELETE FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NULL", sourceId);
             }
         }
-        return publishedBlock(id).response();
+        BlockRow updated = publishedBlock(id);
+        return updated.response(code ? codeDescriptions(updated.menuId()).get(updated.reference()) : null);
     }
 
     @Transactional
@@ -196,6 +202,10 @@ public class ContentService {
         requireMenu(block.menuId(), true);
         retireVideo(id);
         if (jdbc.update("DELETE FROM " + TABLE + " WHERE ID = ? AND MENU_ID IS NOT NULL", id) == 0) throw notFound("Content block not found");
+        if (block.isCode()) {
+            jdbc.update("DELETE FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = ? AND CAST(" + COMMENT_REFERENCE + " AS BINARY) = ?",
+                    block.menuId(), block.reference());
+        }
     }
 
     @Transactional(readOnly = true)
@@ -242,9 +252,24 @@ public class ContentService {
         return Math.addExact(maximum == null ? 0 : maximum, 1);
     }
 
-    private void updateCodeDescription(String id, String body) {
-        // Keep a legacy reference before replacing its BODY.
-        jdbc.update("UPDATE " + TABLE + " SET FILE_NAME = " + CODE_REFERENCE + ", BODY = ? WHERE ID = ?", body, id);
+    private Map<String, String> codeDescriptions(String menuId) {
+        return jdbc.query("SELECT " + COMMENT_REFERENCE + " AS SOURCE_REFERENCE, `COMMENT` FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = ?",
+                rows -> {
+                    var descriptions = new HashMap<String, String>();
+                    while (rows.next()) {
+                        String description = rows.getString("COMMENT");
+                        descriptions.put(rows.getString("SOURCE_REFERENCE"), description == null ? "" : description);
+                    }
+                    return descriptions;
+                }, menuId);
+    }
+
+    private void saveCodeDescription(String menuId, String reference, String description) {
+        var key = CodeSourceKey.fromReference(reference);
+        jdbc.update("""
+                INSERT INTO UPLOADED_CODES_COMMENT (MENU_ID, `PACKAGE`, `CLASS`, `COMMENT`)
+                VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE `COMMENT` = ?
+                """, menuId, key.packageName(), key.className(), description, description);
     }
 
     private int validatedAllowAi(Integer value) {
@@ -298,10 +323,19 @@ public class ContentService {
     public record StoredFile(Resource resource, String name, String contentType, String type) {}
     private record BlockRow(String id, String menuId, int sortOrder, String type, String body,
                             String fileName, String contentType, long fileSize, String createdBy, int allowAi, int isOpened) {
-        BlockResponse response() {
-            boolean code = type.equals("code");
+        boolean isCode() {
+            return type.equals("code");
+        }
+
+        String reference() {
+            return fileName == null ? body : fileName;
+        }
+
+        BlockResponse response(String description) {
+            boolean code = isCode();
             boolean legacyCode = code && fileName == null;
-            return new BlockResponse(id, ContentMenuKey.menuId(menuId), type, legacyCode ? "" : body,
+            String text = code ? (description == null ? "" : description) : body;
+            return new BlockResponse(id, ContentMenuKey.menuId(menuId), type, text,
                     code || fileName == null ? null : "/api/files/" + id,
                     sortOrder, legacyCode ? body : fileName, contentType, fileSize, allowAi, isOpened);
         }
