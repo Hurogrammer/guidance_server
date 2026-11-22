@@ -31,6 +31,9 @@ public class MenuOrderService {
         if (matches.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Menu not found");
         MenuRow selected = matches.getFirst();
         String userType = selected.userType() == null ? null : selected.userType().trim();
+        if ("99".equals(userType)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Operator menus are read-only");
+        }
         String parent = selected.parentId() == null ? "" : selected.parentId().trim();
         if (parent.isEmpty() || "0".equals(selected.level())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Top menus cannot be reordered");

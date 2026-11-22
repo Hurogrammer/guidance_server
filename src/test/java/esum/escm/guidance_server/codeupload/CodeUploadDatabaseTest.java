@@ -57,10 +57,11 @@ class CodeUploadDatabaseTest {
                   PRIMARY KEY (`PACKAGE`, `CLASS_NAME`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
                 """);
-        jdbc.execute("CREATE TABLE PT_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY) ENGINE=InnoDB");
-        jdbc.execute("CREATE TABLE MG_OPER_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY) ENGINE=InnoDB");
-        jdbc.execute("INSERT INTO PT_MENU_AMN VALUES ('menu-a'), ('menu-b'), ('menu-legacy'), ('shared-menu'), ('shared-other')");
-        jdbc.execute("INSERT INTO MG_OPER_MENU_AMN VALUES ('menu-a'), ('shared-menu')");
+        jdbc.execute("CREATE TABLE PT_MENU_AMN (MENU_ID VARCHAR(20) PRIMARY KEY, USR_TPC VARCHAR(10)) ENGINE=InnoDB");
+        jdbc.execute("""
+                INSERT INTO PT_MENU_AMN VALUES ('menu-a', '01'), ('menu-b', '01'), ('menu-legacy', '01'),
+                    ('shared-menu', '01'), ('shared-other', '01'), ('ADMIN01001001', '99'), ('ADMIN01001002', '99')
+                """);
         jdbc.execute("""
                 CREATE TABLE `CONTENT BLOCKS` (
                     ID VARCHAR(36) PRIMARY KEY, MENU_ID VARCHAR(20), SORT_ORDER INT NOT NULL, TYPE VARCHAR(10) NOT NULL,
@@ -123,7 +124,8 @@ class CodeUploadDatabaseTest {
         assertNull(block.fileUrl());
         assertEquals(source.code(), service.get(block.id()).code());
         assertTrue(content.list("menu-b").stream().noneMatch(item -> block.fileName().equals(item.fileName())));
-        assertTrue(content.list("menu-a", "99").stream().noneMatch(item -> block.fileName().equals(item.fileName())));
+        assertTrue(content.list("ADMIN01001001", "99").stream().noneMatch(item -> block.fileName().equals(item.fileName())));
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ResponseStatusException.class, () -> content.list("menu-a", "99")).getStatusCode());
     }
 
     @Test void migratesLongLegacyReferencesAndAllowsDescriptionEdits() {
@@ -155,16 +157,21 @@ class CodeUploadDatabaseTest {
         var other = new CodeUploadRequest(null, "", "shared.v1.js", null,
                 "console.log(1);", "javascript", "Other page description", 1);
         assertEquals(HttpStatus.CREATED, create("shared-menu", null, ordinary).status());
-        var conflict = create("shared-menu", "99", operator);
+        var conflict = create("ADMIN01001002", "99", operator);
         assertEquals(HttpStatus.CONFLICT, conflict.status());
-        assertEquals(HttpStatus.NO_CONTENT, replace("shared-menu", "99", operator, quote(conflict.revision())).status());
+        assertEquals(HttpStatus.NO_CONTENT, replace("ADMIN01001002", "99", operator, quote(conflict.revision())).status());
         var otherConflict = create("shared-other", null, other);
         assertEquals(HttpStatus.CONFLICT, otherConflict.status());
         assertEquals(HttpStatus.NO_CONTENT, replace("shared-other", null, other, quote(otherConflict.revision())).status());
         var ordinaryBlock = content.list("shared-menu").getFirst();
-        var operatorBlock = content.list("shared-menu", "99").getFirst();
+        var operatorBlock = content.list("ADMIN01001002", "99").getFirst();
         assertEquals("Ordinary description", ordinaryBlock.body());
         assertEquals("Operator description", operatorBlock.body());
+        assertEquals(operatorBlock, content.list("ADMIN01001002").getFirst());
+        assertEquals("ADMIN01001002", operatorBlock.menuId());
+        assertEquals("Operator description", jdbc.queryForObject("""
+                SELECT `COMMENT` FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = 'ADMIN01001002'
+                """, String.class));
         assertEquals(ordinaryBlock.fileName(), operatorBlock.fileName());
 
         var edit = new ContentService.UpdateRequest("Edited description", null, null);
@@ -172,7 +179,7 @@ class CodeUploadDatabaseTest {
         assertEquals("Edited description", saved.body());
         assertEquals("Edited description", content.list("shared-menu").getFirst().body());
         assertEquals("Other page description", content.list("shared-other").getFirst().body());
-        assertEquals("Operator description", content.list("shared-menu", "99").getFirst().body());
+        assertEquals("Operator description", content.list("ADMIN01001002", "99").getFirst().body());
         assertEquals(ordinary.code(), service.get(operatorBlock.id()).code());
         assertEquals("Edited description", jdbc.queryForObject("""
                 SELECT `COMMENT` FROM UPLOADED_CODES_COMMENT
@@ -183,7 +190,7 @@ class CodeUploadDatabaseTest {
         assertTrue(content.list("shared-menu").isEmpty());
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM UPLOADED_CODES_COMMENT WHERE MENU_ID = 'shared-menu'", Integer.class));
         assertEquals("Other page description", content.list("shared-other").getFirst().body());
-        assertEquals("Operator description", content.list("shared-menu", "99").getFirst().body());
+        assertEquals("Operator description", content.list("ADMIN01001002", "99").getFirst().body());
     }
 
     @Test void replacesAnAttachedFileAndPreservesItsDescriptionAndFoldedState() throws IOException {
@@ -241,24 +248,24 @@ class CodeUploadDatabaseTest {
         var initial = new CodeUploadRequest(null, "", "script.py", null, "one", "Python", "Operator notes", 1);
         var start = new CountDownLatch(1);
         try (var pool = Executors.newFixedThreadPool(2)) {
-            var a = pool.submit(() -> { start.await(); return create("menu-a", "99", initial); });
-            var b = pool.submit(() -> { start.await(); return create("menu-a", "99", initial); });
+            var a = pool.submit(() -> { start.await(); return create("ADMIN01001001", "99", initial); });
+            var b = pool.submit(() -> { start.await(); return create("ADMIN01001001", "99", initial); });
             start.countDown();
             var results = List.of(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS));
             assertEquals(1, results.stream().filter(row -> row.status() == HttpStatus.CREATED).count());
             var conflict = results.stream().filter(row -> row.status() == HttpStatus.CONFLICT).findFirst().orElseThrow();
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", Integer.class));
-            assertEquals(1, content.list("menu-a", "99").getFirst().allowAi());
+            assertEquals(1, content.list("ADMIN01001001", "99").getFirst().allowAi());
             String confirmed = quote(conflict.revision());
-            assertEquals(HttpStatus.NO_CONTENT, replace("menu-a", "99", python("two", 1), confirmed).status());
+            assertEquals(HttpStatus.NO_CONTENT, replace("ADMIN01001001", "99", python("two", 1), confirmed).status());
             var stale = replace("menu-b", null, python("세", 0), confirmed);
             assertEquals(HttpStatus.PRECONDITION_FAILED, stale.status());
             assertNotEquals(conflict.revision(), stale.revision());
             assertEquals("two", jdbc.queryForObject("SELECT `CODE` FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", String.class));
-            assertEquals(1, content.list("menu-a", "99").getFirst().allowAi());
+            assertEquals(1, content.list("ADMIN01001001", "99").getFirst().allowAi());
             var replaced = replace("menu-b", null, python("세", 0), quote(stale.revision()));
             assertEquals(HttpStatus.NO_CONTENT, replaced.status());
-            var operator = content.list("menu-a", "99");
+            var operator = content.list("ADMIN01001001", "99");
             assertEquals(1, operator.size());
             assertEquals(".script.py", operator.getFirst().fileName());
             assertEquals("Operator notes", operator.getFirst().body());

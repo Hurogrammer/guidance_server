@@ -41,8 +41,11 @@ public class PtMenuAmn implements Serializable {
     /**
      * 상위메뉴
      */
-    @Column(name = "UP_MENU_ID", length = 20)
+    @Column(name = "PARENT_ID", length = 20)
     private String upMenuId;
+
+    @Column(name = "SORT_ORDER", nullable = false)
+    private Integer sortOrder = 0;
 
     /**
      * 서비스그룹명
@@ -173,6 +176,14 @@ public class PtMenuAmn implements Serializable {
 
     public void setUpMenuId(String upMenuId) {
         this.upMenuId = upMenuId;
+    }
+
+    public Integer getSortOrder() {
+        return sortOrder;
+    }
+
+    public void setSortOrder(Integer sortOrder) {
+        this.sortOrder = sortOrder;
     }
 
     public String getServiceGroupName() {

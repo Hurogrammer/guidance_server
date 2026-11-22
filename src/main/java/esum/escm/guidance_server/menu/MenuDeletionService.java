@@ -77,6 +77,9 @@ public class MenuDeletionService {
     }
 
     private static void requireChild(MenuRow menu) {
+        if ("99".equals(menu.userType())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Operator menus are read-only");
+        }
         if (menu.parentId() == null || "0".equals(menu.level())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Top menus cannot be deleted");
         }

@@ -1,10 +1,12 @@
 package esum.escm.guidance_server;
 
 import esum.escm.guidance_server.entities.ContentBlock;
+import esum.escm.guidance_server.menu.MenuScope;
 import esum.escm.guidance_server.repositories.ContentBlockRepository;
 import jakarta.persistence.EntityManagerFactory;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
@@ -17,6 +19,7 @@ import java.util.Map;
 @TestConfiguration
 @EnableJpaRepositories(basePackageClasses = ContentBlockRepository.class)
 @EnableTransactionManagement
+@Import(MenuScope.class)
 public class GuidanceJpaTestConfig {
     @Bean
     LocalContainerEntityManagerFactoryBean entityManagerFactory(DataSource source) {

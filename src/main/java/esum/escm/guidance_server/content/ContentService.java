@@ -5,6 +5,7 @@ import esum.escm.guidance_server.codeupload.CodeSourceKey;
 import esum.escm.guidance_server.entities.ContentBlock;
 import esum.escm.guidance_server.entities.PageCodeCommentKey;
 import esum.escm.guidance_server.entities.UploadedCodeComment;
+import esum.escm.guidance_server.menu.MenuScope;
 import esum.escm.guidance_server.repositories.ContentBlockPayloadRepository;
 import esum.escm.guidance_server.repositories.ContentBlockRepository;
 import esum.escm.guidance_server.repositories.UploadedCodeCommentRepository;
@@ -13,7 +14,6 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,15 +34,15 @@ import java.util.regex.Pattern;
 public class ContentService {
     private static final Set<String> TYPES = Set.of("text", "image", "video", "file");
     private static final Pattern FILE_PATH = Pattern.compile("(?:.*/)?api/files/([0-9a-fA-F-]{36})");
-    private final JdbcTemplate jdbc;
+    private final MenuScope menus;
     private final ContentBlockRepository blocks;
     private final ContentBlockPayloadRepository payloads;
     private final UploadedCodeCommentRepository comments;
     private final VideoStorage videos;
 
-    public ContentService(JdbcTemplate jdbc, ContentBlockRepository blocks, ContentBlockPayloadRepository payloads,
+    public ContentService(MenuScope menus, ContentBlockRepository blocks, ContentBlockPayloadRepository payloads,
                           UploadedCodeCommentRepository comments, VideoStorage videos) {
-        this.jdbc = jdbc;
+        this.menus = menus;
         this.blocks = blocks;
         this.payloads = payloads;
         this.comments = comments;
@@ -56,8 +56,7 @@ public class ContentService {
 
     @Transactional(readOnly = true)
     public List<BlockResponse> list(String menuId, String userType) {
-        String menu = ContentMenuKey.of(menuId, userType);
-        requireMenu(menu, false);
+        String menu = menus.requireId(menuId, userType, false);
         var page = blocks.findByMenuIdOrderBySortOrderAscIdAsc(menu);
         var descriptions = page.stream().anyMatch(ContentBlock::isCode) ? codeDescriptions(menu) : Map.<String, String>of();
         return page.stream().map(block -> response(block, block.isCode() ? descriptions.get(block.codeReference()) : null)).toList();
@@ -65,10 +64,9 @@ public class ContentService {
 
     @Transactional(propagation = Propagation.MANDATORY)
     public void attachCode(String menuId, String userType, String reference, String description, Integer allowAi, String admin) {
-        String menu = ContentMenuKey.of(menuId, userType);
         String body = description == null ? null : validatedBody(description, "code");
         int flag = validatedAllowAi(allowAi);
-        requireMenu(menu, true);
+        String menu = menus.requireId(menuId, userType, true);
         var existing = blocks.findByMenuIdAndType(menu, "code").stream()
                 .filter(block -> reference.equals(block.codeReference())).findFirst();
         if (body != null) saveCodeDescription(menu, reference, body);
@@ -116,11 +114,10 @@ public class ContentService {
 
     @Transactional
     public BlockResponse create(String menuId, CreateRequest request, String admin, String userType) {
-        String menu = ContentMenuKey.of(menuId, userType);
         if (request.type() == null || !TYPES.contains(request.type())) throw badRequest("Choose text, image, video, or file content");
         String body = validatedBody(request.body() == null ? "" : request.body(), request.type());
         int allowAi = validatedAllowAi(request.allowAi());
-        requireMenu(menu, true);
+        String menu = menus.requireId(menuId, userType, true);
         int order = nextOrder(menu);
         if (request.type().equals("text")) {
             if (request.fileUrl() != null) throw badRequest("Text blocks cannot contain a file URL");
@@ -209,7 +206,7 @@ public class ContentService {
 
     private ContentBlock lockPublishedBlock(String id) {
         String menu = blocks.findPublishedMenu(id).orElseThrow(() -> notFound("Content block not found"));
-        requireMenu(menu, true);
+        menus.requireId(menu, null, true);
         return blocks.lockPublishedBlock(id, menu).orElseThrow(() -> notFound("Content block not found"));
     }
 
@@ -222,13 +219,6 @@ public class ContentService {
     private ContentBlock pendingUpload(String id, String admin) {
         return blocks.lockPendingUpload(id, admin)
                 .orElseThrow(() -> notFound("Upload not found or already attached to a page"));
-    }
-
-    private void requireMenu(String id, boolean lock) {
-        String table = ContentMenuKey.isOperator(id) ? "MG_OPER_MENU_AMN" : "PT_MENU_AMN";
-        var menus = jdbc.queryForList("SELECT MENU_ID FROM " + table + " WHERE MENU_ID = ?" + (lock ? " FOR UPDATE" : ""),
-                String.class, ContentMenuKey.menuId(id));
-        if (menus.isEmpty()) throw notFound("Menu not found");
     }
 
     private int nextOrder(String menuId) {
@@ -253,7 +243,7 @@ public class ContentService {
         String text = block.isCode() ? (description == null ? "" : description) : block.getBody();
         String url = block.isCode() || block.getFileName() == null ? null : "/api/files/" + block.getId();
         String fileName = block.isCode() ? block.codeReference() : block.getFileName();
-        return new BlockResponse(block.getId(), ContentMenuKey.menuId(block.getMenuId()), block.getType(), text, url,
+        return new BlockResponse(block.getId(), block.getMenuId(), block.getType(), text, url,
                 block.getSortOrder(), fileName, block.getContentType(), block.getFileSize(), block.getAllowAi(), block.getOpened());
     }
 
