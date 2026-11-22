@@ -98,7 +98,7 @@ public class MenuRegistrationService {
     }
 
     private void requireUserType(String userType, boolean lock) {
-        if (userType != null && "99".equals(userType.trim())) throw bad("Operator menus are read-only");
+        if (userType != null && "99".equals(userType.trim())) throw bad("Type 99 menu registration is unavailable");
         if (userType == null || userType.isBlank() || userType.length() > 10) throw bad("Choose a user type");
         var matches = jdbc.queryForList("SELECT SIMP_C FROM MG_COMN_C_AMN WHERE SIMP_TPC = 'USR_TPC' AND SIMP_C = ?"
                 + (lock ? " FOR UPDATE" : ""), String.class, userType);
