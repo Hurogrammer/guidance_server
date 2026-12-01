@@ -52,11 +52,11 @@ final class PlantUmlRenderer {
             throw badRequest("PlantUML could not read the diagram" + line + ". Check its syntax and includes.");
         }
         if (diagram.getNbImages() != 1) throw badRequest("Upload one diagram page per file.");
-        var png = new ByteArrayOutputStream();
-        var image = diagram.exportDiagram(png, 0, new FileFormatOption(FileFormat.PNG, false));
-        if (image.getStatus() != 0 || png.size() == 0) throw badRequest("PlantUML could not render the diagram.");
-        if (png.size() > ContentFilePolicy.MAX_BYTES) throw badRequest("The rendered diagram must be 15 MB or smaller.");
-        return png.toByteArray();
+        var svg = new ByteArrayOutputStream();
+        var image = diagram.exportDiagram(svg, 0, new FileFormatOption(FileFormat.SVG, false));
+        if (image.getStatus() != 0 || svg.size() == 0) throw badRequest("PlantUML could not render the diagram.");
+        if (svg.size() > ContentFilePolicy.MAX_BYTES) throw badRequest("The rendered diagram must be 15 MB or smaller.");
+        return svg.toByteArray();
     }
 
     private static ResponseStatusException badRequest(String message) {

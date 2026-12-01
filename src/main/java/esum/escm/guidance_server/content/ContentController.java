@@ -2,6 +2,7 @@ package esum.escm.guidance_server.content;
 
 import jakarta.servlet.http.HttpServletRequest;
 
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
@@ -28,8 +29,8 @@ public class ContentController {
                                                @RequestParam(required = false) String usrTpc) throws IOException {
         if (ContentService.PLANT_UML_TYPE.equals(request.type())) {
             String fileName = ContentFilePolicy.fileName(request.fileName());
-            var png = PlantUmlRenderer.render(request.body());
-            return content.createPlantUml(menuId, usrTpc, admin, fileName, request.body(), request.allowAi(), png);
+            var svg = PlantUmlRenderer.render(request.body());
+            return content.createPlantUml(menuId, usrTpc, admin, fileName, request.body(), request.allowAi(), svg);
         }
         return usrTpc == null ? content.create(menuId, request, admin) : content.create(menuId, request, admin, usrTpc);
     }
@@ -58,20 +59,30 @@ public class ContentController {
 
     @GetMapping("/api/files/{id}")
     public ResponseEntity<Resource> file(@PathVariable String id, HttpServletRequest request) throws IOException {
-        return fileResponse(id, false, request.getMethod().equals("HEAD"));
+        return fileResponse(content.file(id), false, request.getMethod().equals("HEAD"));
+    }
+
+    @GetMapping(path = "/api/files/{id}", params = "format=svg")
+    public ResponseEntity<Resource> svgPreview(@PathVariable String id, HttpServletRequest request) throws IOException {
+        var legacy = content.legacyPlantUmlSource(id);
+        if (legacy.isEmpty()) return file(id, request);
+        var diagram = legacy.get();
+        var svg = new ByteArrayResource(PlantUmlRenderer.render(diagram.source()));
+        var preview = new ContentService.StoredFile(svg, diagram.fileName(), ContentService.SVG_CONTENT_TYPE, ContentService.PLANT_UML_TYPE);
+        return fileResponse(preview, false, request.getMethod().equals("HEAD"));
     }
 
     @GetMapping("/api/files/{id}/download")
     public ResponseEntity<Resource> download(@PathVariable String id, HttpServletRequest request) throws IOException {
-        return fileResponse(id, true, request.getMethod().equals("HEAD"));
+        return fileResponse(content.file(id), true, request.getMethod().equals("HEAD"));
     }
 
-    private ResponseEntity<Resource> fileResponse(String id, boolean download, boolean head) throws IOException {
-        var file = content.file(id);
+    private ResponseEntity<Resource> fileResponse(ContentService.StoredFile file, boolean download, boolean head) throws IOException {
         String name = file.name();
+        boolean svg = ContentService.SVG_CONTENT_TYPE.equals(file.contentType());
         if (ContentService.PLANT_UML_TYPE.equals(file.type())) {
             int extension = name.lastIndexOf('.');
-            name = (extension > 0 ? name.substring(0, extension) : name) + ".png";
+            name = (extension > 0 ? name.substring(0, extension) : name) + (svg ? ".svg" : ".png");
         }
         var disposition = (download || file.type().equals("file") ? ContentDisposition.attachment() : ContentDisposition.inline())
                 .filename(name, StandardCharsets.UTF_8).build();
@@ -80,8 +91,8 @@ public class ContentController {
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                 .header("X-Content-Type-Options", "nosniff");
-        if ("image/svg+xml".equals(file.contentType())) {
-            // Also protect direct navigation to an uploaded SVG, outside the page's <img>.
+        if (svg) {
+            // Protect SVG files when opened directly.
             response.header("Content-Security-Policy", "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
                     .header("Referrer-Policy", "no-referrer");
         }

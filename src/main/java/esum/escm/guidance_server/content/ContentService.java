@@ -27,6 +27,7 @@ import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -34,6 +35,7 @@ import java.util.regex.Pattern;
 @Service
 public class ContentService {
     static final String PLANT_UML_TYPE = "plantuml";
+    static final String SVG_CONTENT_TYPE = "image/svg+xml";
     private static final Set<String> TYPES = Set.of("text", "image", "video", "file");
     private static final Pattern FILE_PATH = Pattern.compile("(?:.*/)?api/files/([0-9a-fA-F-]{36})");
     private final MenuScope menus;
@@ -135,14 +137,14 @@ public class ContentService {
 
     @Transactional
     public BlockResponse createPlantUml(String menuId, String userType, String admin, String fileName,
-                                        String source, Integer allowAi, byte[] png) {
+                                        String source, Integer allowAi, byte[] svg) {
         int flag = validatedAllowAi(allowAi);
         String menu = menus.requireId(menuId, userType, true);
         var block = new ContentBlock(PLANT_UML_TYPE, source, admin);
-        block.setFile(fileName, MediaType.IMAGE_PNG_VALUE, png.length);
+        block.setFile(fileName, SVG_CONTENT_TYPE, svg.length);
         block.attachTo(menu, nextOrder(menu), source, flag);
         blocks.saveAndFlush(block);
-        payloads.storeData(block.getId(), Hibernate.getLobHelper().createBlob(png));
+        payloads.storeData(block.getId(), Hibernate.getLobHelper().createBlob(svg));
         return response(block, null);
     }
 
@@ -207,6 +209,13 @@ public class ContentService {
         payloads.findPageVideoReferences(menuId, VideoStorage.REFERENCE_BYTES).forEach(videos::deleteAfterCommit);
         blocks.deleteForPage(menuId);
         comments.deleteForPage(menuId);
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<LegacyPlantUmlSource> legacyPlantUmlSource(String id) {
+        return blocks.findByIdAndMenuIdIsNotNull(id)
+                .filter(block -> PLANT_UML_TYPE.equals(block.getType()) && MediaType.IMAGE_PNG_VALUE.equals(block.getContentType()))
+                .map(block -> new LegacyPlantUmlSource(block.getFileName(), block.getBody()));
     }
 
     @Transactional(readOnly = true)
@@ -314,4 +323,5 @@ public class ContentService {
         }
     }
     public record StoredFile(Resource resource, String name, String contentType, String type) {}
+    record LegacyPlantUmlSource(String fileName, String source) {}
 }

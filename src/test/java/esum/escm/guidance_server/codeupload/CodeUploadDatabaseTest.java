@@ -110,17 +110,18 @@ class CodeUploadDatabaseTest {
         String diagram = "@startuml\r\nAlice -> Bob: 안녕\r\n@enduml\r\n' ";
         // Backslashes could double the packet size when bound as text SQL.
         String source = diagram + "\\".repeat(10 * 1024 * 1024 - diagram.getBytes(StandardCharsets.UTF_8).length);
-        byte[] png = HexFormat.of().parseHex("89504e470d0a1a0a");
+        byte[] svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>안녕</text></svg>"
+                .getBytes(StandardCharsets.UTF_8);
         String menu = "ADMIN01001002";
-        var block = content.createPlantUml(menu, "99", "admin", "안내.puml", source, 0, png);
+        var block = content.createPlantUml(menu, "99", "admin", "안내.puml", source, 0, svg);
         try {
             assertEquals(block, content.list(menu, "99").stream()
                     .filter(item -> item.id().equals(block.id())).findFirst().orElseThrow());
             assertEquals(source, block.body());
             assertEquals("/api/files/" + block.id(), block.fileUrl());
             var preview = content.file(block.id());
-            assertEquals("image/png", preview.contentType());
-            assertArrayEquals(png, preview.resource().getContentAsByteArray());
+            assertEquals("image/svg+xml", preview.contentType());
+            assertArrayEquals(svg, preview.resource().getContentAsByteArray());
             assertThrows(ResponseStatusException.class,
                     () -> content.update(block.id(), new ContentService.UpdateRequest("different", null, null), "admin"));
             assertEquals(0, content.setOpened(block.id(), new ContentService.OpenStateRequest(0)).isOpened());
