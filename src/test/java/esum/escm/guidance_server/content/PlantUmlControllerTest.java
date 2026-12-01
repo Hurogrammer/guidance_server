@@ -20,6 +20,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class PlantUmlControllerTest {
+    private static final int TEN_MIB = 10 * 1024 * 1024;
     private static final String ADMIN = "fixture-admin";
     private static final String PATH = "/api/menus/ADMIN01001001/blocks";
     private static final JsonMapper JSON = new JsonMapper();
@@ -57,6 +58,17 @@ class PlantUmlControllerTest {
     }
 
     @Test
+    void acceptsPlantUmlAtTheTenMebibyteLimit() throws Exception {
+        String diagram = "@startuml\nAlice -> Bob: hello\n@enduml\n' ";
+        String source = diagram + "x".repeat(TEN_MIB - diagram.length());
+        mvc.perform(post(PATH).header("Authorization", "Bearer fixture")
+                        .contentType(MediaType.APPLICATION_JSON).content(request(source)))
+                .andExpect(status().isOk());
+        verify(content).createPlantUml(eq("ADMIN01001001"), isNull(), eq(ADMIN), eq("overview.puml"),
+                eq(source), eq(1), any(byte[].class));
+    }
+
+    @Test
     void rejectsAnonymousUploadsInvalidSourceAndOversizedFilesBeforeSaving() throws Exception {
         mvc.perform(post(PATH).contentType(MediaType.APPLICATION_JSON)
                         .content(request("@startuml\nAlice -> Bob: hello\n@enduml")))
@@ -68,7 +80,7 @@ class PlantUmlControllerTest {
                     .andExpect(status().isBadRequest());
         }
         mvc.perform(post(PATH).header("Authorization", "Bearer fixture")
-                        .contentType(MediaType.APPLICATION_JSON).content(request("가".repeat(22_000))))
+                        .contentType(MediaType.APPLICATION_JSON).content(request("가".repeat(TEN_MIB / 3 + 1))))
                 .andExpect(status().is(413));
         verifyNoInteractions(content);
     }

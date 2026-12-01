@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.concurrent.Semaphore;
 
 final class PlantUmlRenderer {
-    private static final int MAX_SOURCE_BYTES = 64 * 1024;
+    private static final int MAX_SOURCE_BYTES = 10 * 1024 * 1024;
     private static final Semaphore RENDER_SLOTS = new Semaphore(2);
 
     static {
@@ -29,7 +29,7 @@ final class PlantUmlRenderer {
     static byte[] render(String source) throws IOException {
         if (source == null || source.isBlank()) throw badRequest("Choose a non-empty PlantUML file.");
         if (source.length() > MAX_SOURCE_BYTES || source.getBytes(StandardCharsets.UTF_8).length > MAX_SOURCE_BYTES) {
-            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "PlantUML files must be 64 KB or smaller.");
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "PlantUML files must be 10 MiB or smaller.");
         }
         if (!RENDER_SLOTS.tryAcquire()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "The diagram renderer is busy. Try again shortly.");

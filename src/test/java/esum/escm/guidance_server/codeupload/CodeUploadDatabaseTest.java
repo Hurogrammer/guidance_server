@@ -18,10 +18,12 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -47,6 +49,9 @@ class CodeUploadDatabaseTest {
                 "Use a loopback-only, empty java_codes_test database");
         var database = new DriverManagerDataSource(url.replaceFirst("^jdbc:mysql:", "jdbc:mariadb:"), System.getenv("JAVA_CODES_TEST_USER"),
                 System.getenv("JAVA_CODES_TEST_PASSWORD"));
+        var connectionProperties = new Properties();
+        connectionProperties.setProperty("useServerPrepStmts", "true");
+        database.setConnectionProperties(connectionProperties);
         jdbc = new JdbcTemplate(database);
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()", Integer.class));
         jdbc.execute("""
@@ -102,7 +107,9 @@ class CodeUploadDatabaseTest {
     }
 
     @Test void publishesPlantUmlSourceAndPreviewTogetherAndDeletesBoth() throws IOException {
-        String source = "@startuml\r\nAlice -> Bob: 안녕\r\n@enduml\r\n";
+        String diagram = "@startuml\r\nAlice -> Bob: 안녕\r\n@enduml\r\n' ";
+        // Backslashes could double the packet size when bound as text SQL.
+        String source = diagram + "\\".repeat(10 * 1024 * 1024 - diagram.getBytes(StandardCharsets.UTF_8).length);
         byte[] png = HexFormat.of().parseHex("89504e470d0a1a0a");
         String menu = "ADMIN01001002";
         var block = content.createPlantUml(menu, "99", "admin", "안내.puml", source, 0, png);
