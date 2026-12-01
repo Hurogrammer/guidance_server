@@ -14,6 +14,7 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,6 +33,7 @@ import java.util.regex.Pattern;
 
 @Service
 public class ContentService {
+    static final String PLANT_UML_TYPE = "plantuml";
     private static final Set<String> TYPES = Set.of("text", "image", "video", "file");
     private static final Pattern FILE_PATH = Pattern.compile("(?:.*/)?api/files/([0-9a-fA-F-]{36})");
     private final MenuScope menus;
@@ -132,10 +134,26 @@ public class ContentService {
     }
 
     @Transactional
+    public BlockResponse createPlantUml(String menuId, String userType, String admin, String fileName,
+                                        String source, Integer allowAi, byte[] png) {
+        int flag = validatedAllowAi(allowAi);
+        String menu = menus.requireId(menuId, userType, true);
+        var block = new ContentBlock(PLANT_UML_TYPE, source, admin);
+        block.setFile(fileName, MediaType.IMAGE_PNG_VALUE, png.length);
+        block.attachTo(menu, nextOrder(menu), source, flag);
+        blocks.saveAndFlush(block);
+        payloads.storeData(block.getId(), Hibernate.getLobHelper().createBlob(png));
+        return response(block, null);
+    }
+
+    @Transactional
     public BlockResponse update(String id, UpdateRequest patch, String admin) {
         if (patch.allowAi() != null) validatedAllowAi(patch.allowAi());
         var block = lockPublishedBlock(id);
         if (block.isCode() && patch.fileUrl() != null) throw badRequest("Use Add code to replace a saved source.");
+        if (PLANT_UML_TYPE.equals(block.getType()) && (patch.body() != null || patch.fileUrl() != null)) {
+            throw badRequest("Upload a new PlantUML file to change this diagram.");
+        }
         if (patch.body() != null) {
             String body = validatedBody(patch.body(), block.getType());
             if (block.isCode()) saveCodeDescription(block.getMenuId(), block.codeReference(), body);

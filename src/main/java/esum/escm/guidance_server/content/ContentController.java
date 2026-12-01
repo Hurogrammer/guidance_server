@@ -25,7 +25,12 @@ public class ContentController {
     @PostMapping("/api/menus/{menuId}/blocks")
     public ContentService.BlockResponse create(@PathVariable String menuId, @RequestBody ContentService.CreateRequest request,
                                                @RequestAttribute(ContentWebConfiguration.ADMIN_ATTRIBUTE) String admin,
-                                               @RequestParam(required = false) String usrTpc) {
+                                               @RequestParam(required = false) String usrTpc) throws IOException {
+        if (ContentService.PLANT_UML_TYPE.equals(request.type())) {
+            String fileName = ContentFilePolicy.fileName(request.fileName());
+            var png = PlantUmlRenderer.render(request.body());
+            return content.createPlantUml(menuId, usrTpc, admin, fileName, request.body(), request.allowAi(), png);
+        }
         return usrTpc == null ? content.create(menuId, request, admin) : content.create(menuId, request, admin, usrTpc);
     }
 
@@ -63,8 +68,13 @@ public class ContentController {
 
     private ResponseEntity<Resource> fileResponse(String id, boolean download, boolean head) throws IOException {
         var file = content.file(id);
+        String name = file.name();
+        if (ContentService.PLANT_UML_TYPE.equals(file.type())) {
+            int extension = name.lastIndexOf('.');
+            name = (extension > 0 ? name.substring(0, extension) : name) + ".png";
+        }
         var disposition = (download || file.type().equals("file") ? ContentDisposition.attachment() : ContentDisposition.inline())
-                .filename(file.name(), StandardCharsets.UTF_8).build();
+                .filename(name, StandardCharsets.UTF_8).build();
         var response = ResponseEntity.ok().contentType(MediaType.parseMediaType(file.contentType()))
                 .cacheControl(CacheControl.noStore())
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())

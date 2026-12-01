@@ -26,11 +26,7 @@ final class ContentFilePolicy {
 
     static FileInfo inspect(MultipartFile file) throws IOException {
         if (file == null || file.isEmpty()) throw badRequest("Choose a non-empty file to upload");
-        String name = file.getOriginalFilename();
-        if (name == null) throw badRequest("A filename is required");
-        name = name.replace('\\', '/');
-        name = name.substring(name.lastIndexOf('/') + 1).replaceAll("\\p{Cntrl}", "").trim();
-        if (name.isBlank() || name.length() > 255) throw badRequest("The filename must be between 1 and 255 characters");
+        String name = fileName(file.getOriginalFilename());
         String extension = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
         String mime = MIME_TYPES.get(extension);
         if (mime == null) throw badRequest("Supported files: PNG, JPG, GIF, WebP, SVG, MP4, WebM, OGV, TXT, CSV, Excel, Word, PDF");
@@ -59,6 +55,14 @@ final class ContentFilePolicy {
         if (!valid) throw badRequest("The file contents do not match its extension");
         if (extension.equals("svg")) SvgFilePolicy.validate(file);
         return new FileInfo(name, mime, type, file.getSize());
+    }
+
+    static String fileName(String name) {
+        if (name == null) throw badRequest("A filename is required");
+        name = name.replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1).replaceAll("\\p{Cntrl}", "").trim();
+        if (name.isBlank() || name.length() > 255) throw badRequest("The filename must be between 1 and 255 characters");
+        return name;
     }
 
     private static ResponseStatusException badRequest(String message) { return new ResponseStatusException(HttpStatus.BAD_REQUEST, message); }

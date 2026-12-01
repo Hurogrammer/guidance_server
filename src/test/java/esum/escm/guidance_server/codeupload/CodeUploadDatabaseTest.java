@@ -73,6 +73,7 @@ class CodeUploadDatabaseTest {
                 """);
         jdbc.execute(Files.readString(Path.of("sql/java-codes-upload.sql")));
         jdbc.execute(Files.readString(Path.of("sql/code-content-block-type.sql")));
+        jdbc.execute(Files.readString(Path.of("sql/plantuml-content-block-type.sql")));
         jdbc.update("INSERT INTO `JAVA_CODES` (`PACKAGE`, `CLASS_NAME`, `CLASS_TYPE`, `LANGUAGE_NAME`, `CODE`) VALUES (?, ?, 'class', 'java', 'legacy source')",
                 LEGACY_PACKAGE, LEGACY_CLASS);
         jdbc.update("INSERT INTO `CONTENT BLOCKS` (ID, MENU_ID, SORT_ORDER, TYPE, BODY, CREATED_BY) VALUES ('legacy-code', 'menu-legacy', 1, 'code', ?, 'admin')",
@@ -98,6 +99,29 @@ class CodeUploadDatabaseTest {
 
     @AfterAll static void closeContext() {
         if (context != null) context.close();
+    }
+
+    @Test void publishesPlantUmlSourceAndPreviewTogetherAndDeletesBoth() throws IOException {
+        String source = "@startuml\r\nAlice -> Bob: 안녕\r\n@enduml\r\n";
+        byte[] png = HexFormat.of().parseHex("89504e470d0a1a0a");
+        String menu = "ADMIN01001002";
+        var block = content.createPlantUml(menu, "99", "admin", "안내.puml", source, 0, png);
+        try {
+            assertEquals(block, content.list(menu, "99").stream()
+                    .filter(item -> item.id().equals(block.id())).findFirst().orElseThrow());
+            assertEquals(source, block.body());
+            assertEquals("/api/files/" + block.id(), block.fileUrl());
+            var preview = content.file(block.id());
+            assertEquals("image/png", preview.contentType());
+            assertArrayEquals(png, preview.resource().getContentAsByteArray());
+            assertThrows(ResponseStatusException.class,
+                    () -> content.update(block.id(), new ContentService.UpdateRequest("different", null, null), "admin"));
+            assertEquals(0, content.setOpened(block.id(), new ContentService.OpenStateRequest(0)).isOpened());
+        } finally {
+            content.delete(block.id());
+        }
+        assertThrows(ResponseStatusException.class, () -> content.file(block.id()));
+        assertTrue(content.list(menu, "99").stream().noneMatch(item -> item.id().equals(block.id())));
     }
 
     @Test void savesExactSourceWithLongImportsAndPublishesItsReferenceOnlyOnTheUploadingPage() {
