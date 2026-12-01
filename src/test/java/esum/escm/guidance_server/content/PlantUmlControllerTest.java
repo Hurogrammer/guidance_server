@@ -9,6 +9,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.server.ResponseStatusException;
+import org.w3c.dom.Element;
 import tools.jackson.databind.json.JsonMapper;
 
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -46,15 +47,17 @@ class PlantUmlControllerTest {
 
     @Test
     void createsSearchableSvgAndKeepsTheExactSource() throws Exception {
-        String source = "\uFEFF@startuml\r\nclass Gateway\r\nGateway --> Manual\r\n@enduml\r\n";
+        String source = "\uFEFF@startuml\r\nskinparam defaultFontName Arial\r\n"
+                + "class \"한글 간격\" as Gateway\r\nGateway --> Manual\r\n@enduml\r\n";
         when(content.createPlantUml(eq("ADMIN01001001"), eq("99"), eq(ADMIN), eq("overview.puml"),
                 eq(source), eq(1), any(byte[].class))).thenAnswer(call -> {
             byte[] svg = call.getArgument(6);
             var image = DocumentBuilderFactory.newDefaultNSInstance().newDocumentBuilder()
                     .parse(new ByteArrayInputStream(svg));
             assertEquals("http://www.w3.org/2000/svg", image.getDocumentElement().getNamespaceURI());
-            assertEquals("Gateway", image.getElementsByTagNameNS("http://www.w3.org/2000/svg", "text")
-                    .item(0).getTextContent());
+            var label = (Element) image.getElementsByTagNameNS("http://www.w3.org/2000/svg", "text").item(0);
+            assertEquals("한글 간격", label.getTextContent());
+            assertEquals("spacingAndGlyphs", label.getAttribute("lengthAdjust"));
             return new ContentService.BlockResponse("block", "ADMIN01001001", "plantuml", source,
                     "/api/files/block", 1, "overview.puml", ContentService.SVG_CONTENT_TYPE, svg.length, 1);
         });
@@ -81,7 +84,8 @@ class PlantUmlControllerTest {
                 .andExpect(content().contentType("image/svg+xml"))
                 .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, containsString("overview.svg")))
                 .andExpect(header().string("Content-Security-Policy", containsString("script-src 'none'")))
-                .andExpect(xpath("//*[local-name()='text' and .='Legacy message']").exists());
+                .andExpect(xpath("//*[local-name()='text' and .='Legacy message' and @textLength]"
+                        + "/@lengthAdjust").string("spacingAndGlyphs"));
         mvc.perform(get("/api/files/legacy"))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType(MediaType.IMAGE_PNG))
