@@ -71,6 +71,7 @@ public class ContentBlock {
     public int getSortOrder() { return sortOrder; }
     public int getAllowAi() { return allowAi; }
     public int getOpened() { return opened; }
+    public String getCreatedBy() { return createdBy; }
 
     public void setBody(String body) { this.body = body; }
     public void setAllowAi(int allowAi) { this.allowAi = allowAi; }

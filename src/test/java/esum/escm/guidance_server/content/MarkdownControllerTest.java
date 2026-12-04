@@ -1,5 +1,10 @@
 package esum.escm.guidance_server.content;
 
+import esum.escm.guidance_server.entities.ContentBlock;
+import esum.escm.guidance_server.menu.MenuScope;
+import esum.escm.guidance_server.repositories.ContentBlockPayloadRepository;
+import esum.escm.guidance_server.repositories.ContentBlockRepository;
+import esum.escm.guidance_server.repositories.UploadedCodeCommentRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ByteArrayResource;
@@ -16,6 +21,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.*;
@@ -23,6 +29,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -42,7 +49,7 @@ class MarkdownControllerTest {
         when(auth.requireMember(isNull())).thenThrow(new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Sign in"));
         when(auth.requireMember("Bearer fixture")).thenReturn(MEMBER);
         mvc = MockMvcBuilders.standaloneSetup(new ContentController(content))
-                .addMappedInterceptors(new String[]{"/api/menus/*/markdown"}, ContentWebConfiguration.memberInterceptor(auth))
+                .addMappedInterceptors(ContentWebConfiguration.MEMBER_PATHS, ContentWebConfiguration.memberInterceptor(auth))
                 .setControllerAdvice(new ContentExceptionHandler()).build();
     }
 
@@ -128,8 +135,66 @@ class MarkdownControllerTest {
     }
 
     @Test
+    void aMemberListsAndDeletesOwnMarkdownThroughTheMemberPaths() throws Exception {
+        when(content.ownMarkdownIds("01001001", "99", MEMBER)).thenReturn(List.of("block"));
+        mvc.perform(get(PATH + "/mine").queryParam("usrTpc", "99").header("Authorization", "Bearer fixture"))
+                .andExpect(status().isOk())
+                .andExpect(content().json("[\"block\"]"));
+        mvc.perform(delete("/api/markdown/block").header("Authorization", "Bearer fixture"))
+                .andExpect(status().isNoContent());
+        verify(content).deleteOwnMarkdown("block", MEMBER);
+
+        doThrow(new ResponseStatusException(HttpStatus.FORBIDDEN, "You can delete only the Markdown files that you uploaded."))
+                .when(content).deleteOwnMarkdown("other", MEMBER);
+        mvc.perform(delete("/api/markdown/other").header("Authorization", "Bearer fixture"))
+                .andExpect(status().isForbidden())
+                .andExpect(content().string("You can delete only the Markdown files that you uploaded."));
+
+        mvc.perform(get(PATH + "/mine")).andExpect(status().isUnauthorized());
+        mvc.perform(delete("/api/markdown/block")).andExpect(status().isUnauthorized());
+        verify(content, times(1)).deleteOwnMarkdown("block", MEMBER);
+        verify(auth, never()).requireAdmin(any());
+    }
+
+    @Test
+    void onlyTheUploaderCanDeleteAMarkdownBlock() {
+        var menus = mock(MenuScope.class);
+        var blocks = mock(ContentBlockRepository.class);
+        var service = new ContentService(menus, blocks, mock(ContentBlockPayloadRepository.class),
+                mock(UploadedCodeCommentRepository.class), mock(VideoStorage.class));
+        var markdown = block("md", "markdown", "reader");
+        var text = block("text", "text", "reader");
+        var other = block("other", "markdown", "another");
+        when(blocks.findPublishedMenu(anyString())).thenReturn(Optional.of("01001001"));
+        when(blocks.lockPublishedBlock("md", "01001001")).thenReturn(Optional.of(markdown));
+        when(blocks.lockPublishedBlock("text", "01001001")).thenReturn(Optional.of(text));
+        when(menus.requireId("01001001", null, false)).thenReturn("01001001");
+        when(blocks.findByMenuIdAndType("01001001", "markdown")).thenReturn(List.of(markdown, other));
+
+        assertEquals(List.of("md"), service.ownMarkdownIds("01001001", null, "reader"));
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
+                () -> service.deleteOwnMarkdown("md", "another")).getStatusCode());
+        // A member cannot use this path to delete other content, even content with the same uploader name.
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ResponseStatusException.class,
+                () -> service.deleteOwnMarkdown("text", "reader")).getStatusCode());
+        verify(blocks, never()).delete(any());
+
+        service.deleteOwnMarkdown("md", "reader");
+        verify(blocks).delete(markdown);
+        verify(menus, times(3)).requireId("01001001", null, true);
+    }
+
+    private static ContentBlock block(String id, String type, String uploader) {
+        var block = mock(ContentBlock.class);
+        when(block.getId()).thenReturn(id);
+        when(block.getType()).thenReturn(type);
+        when(block.getCreatedBy()).thenReturn(uploader);
+        return block;
+    }
+
+    @Test
     void findsPlantUmlCodeBlocksLikeAMarkdownReader() {
-        String markdown = "﻿1. Step\r\n\r\n   ```PlantUML title\r\n   @startuml\r\n     A -> B\r\n   @enduml\r\n   ```\r\n"
+        String markdown = "\uFEFF1. Step\r\n\r\n   ```PlantUML title\r\n   @startuml\r\n     A -> B\r\n   @enduml\r\n   ```\r\n"
                 + "~~~uml\nC -> D\n```\nstill code\n~~~\n"
                 + "````md\n```plantuml\nnot a diagram\n```\n````\n"
                 + "Use ```plantuml``` in a sentence.\n"

@@ -163,6 +163,25 @@ public class ContentService {
         return response(block, null);
     }
 
+    /** The page shows Delete to a member only on these blocks. The public list does not name the uploader. */
+    @Transactional(readOnly = true)
+    public List<String> ownMarkdownIds(String menuId, String userType, String member) {
+        String menu = menus.requireId(menuId, userType, false);
+        return blocks.findByMenuIdAndType(menu, MARKDOWN_TYPE).stream()
+                .filter(block -> member.equals(block.getCreatedBy())).map(ContentBlock::getId).toList();
+    }
+
+    /** A member who is not an admin can delete only the Markdown files that the same account uploaded. */
+    @Transactional
+    public void deleteOwnMarkdown(String id, String member) {
+        var block = lockPublishedBlock(id);
+        if (!MARKDOWN_TYPE.equals(block.getType())) throw notFound("Markdown file not found");
+        if (!member.equals(block.getCreatedBy())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can delete only the Markdown files that you uploaded.");
+        }
+        blocks.delete(block);
+    }
+
     @Transactional
     public BlockResponse update(String id, UpdateRequest patch, String admin) {
         if (patch.allowAi() != null) validatedAllowAi(patch.allowAi());

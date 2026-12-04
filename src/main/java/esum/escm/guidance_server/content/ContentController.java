@@ -52,6 +52,22 @@ public class ContentController {
         return content.createMarkdown(menuId, usrTpc, member, fileName, request.body(), request.allowAi(), diagrams);
     }
 
+    /** The IDs of the Markdown blocks on this page that the signed-in member uploaded. */
+    @GetMapping("/api/menus/{menuId}/markdown/mine")
+    public List<String> ownMarkdown(@PathVariable String menuId,
+                                    @RequestAttribute(ContentWebConfiguration.MEMBER_ATTRIBUTE) String member,
+                                    @RequestParam(required = false) String usrTpc) {
+        return content.ownMarkdownIds(menuId, usrTpc, member);
+    }
+
+    /** The uploader deletes an own Markdown file. Admins delete any block with DELETE /api/blocks/{id}. */
+    @DeleteMapping("/api/markdown/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteOwnMarkdown(@PathVariable String id,
+                                  @RequestAttribute(ContentWebConfiguration.MEMBER_ATTRIBUTE) String member) {
+        content.deleteOwnMarkdown(id, member);
+    }
+
     @PutMapping("/api/blocks/{id}")
     public ContentService.BlockResponse update(@PathVariable String id, @RequestBody ContentService.UpdateRequest request,
                                                @RequestAttribute(ContentWebConfiguration.ADMIN_ATTRIBUTE) String admin) {

@@ -73,7 +73,7 @@ final class MarkdownDiagrams {
     /** Reads fenced code blocks whose language is plantuml, puml or uml. */
     static List<String> plantUmlSources(String markdown) {
         var sources = new ArrayList<String>();
-        String text = LINE_BREAK.matcher(markdown.startsWith("﻿") ? markdown.substring(1) : markdown).replaceAll("\n");
+        String text = LINE_BREAK.matcher(markdown.startsWith("\uFEFF") ? markdown.substring(1) : markdown).replaceAll("\n");
         String marker = null;
         int indent = 0;
         StringBuilder diagram = null;
