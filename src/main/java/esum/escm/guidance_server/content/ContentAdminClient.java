@@ -30,8 +30,19 @@ public class ContentAdminClient {
     ContentAdminClient(RestClient client) { this.client = client; }
 
     public String requireAdmin(String authorization) {
+        Session session = session(authorization, "Admin sign-in is required");
+        if (!session.admin()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Admin access is required");
+        return session.username();
+    }
+
+    /** Any signed-in account is a member. An admin is a member too. */
+    public String requireMember(String authorization) {
+        return session(authorization, "Sign-in is required").username();
+    }
+
+    private Session session(String authorization, String signInMessage) {
         if (authorization == null || !authorization.startsWith("Bearer ") || authorization.length() <= 7) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Admin sign-in is required");
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, signInMessage);
         }
         try {
             Session session = client.get().uri("/api/auth/me").header(HttpHeaders.AUTHORIZATION, authorization)
@@ -40,11 +51,10 @@ public class ContentAdminClient {
                     || session.expiresAt() == null || !session.expiresAt().isAfter(Instant.now())) {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Please sign in again");
             }
-            if (!session.admin()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Admin access is required");
-            return session.username();
+            return session;
         } catch (RestClientResponseException error) {
             if (error.getStatusCode().value() == 401 || error.getStatusCode().value() == 403) {
-                throw new ResponseStatusException(error.getStatusCode(), "Admin sign-in is required");
+                throw new ResponseStatusException(error.getStatusCode(), signInMessage);
             }
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "The authentication service is unavailable");
         } catch (RestClientException error) {

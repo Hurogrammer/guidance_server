@@ -7,10 +7,12 @@ import org.springframework.core.io.Resource;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
 
 @CrossOrigin(exposedHeaders = {"Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges"})
 @RestController
@@ -33,6 +35,21 @@ public class ContentController {
             return content.createPlantUml(menuId, usrTpc, admin, fileName, request.body(), request.allowAi(), svg);
         }
         return usrTpc == null ? content.create(menuId, request, admin) : content.create(menuId, request, admin, usrTpc);
+    }
+
+    /** Any signed-in member can add a Markdown file to a page. */
+    @PostMapping("/api/menus/{menuId}/markdown")
+    public ContentService.BlockResponse uploadMarkdown(@PathVariable String menuId, @RequestBody ContentService.MarkdownRequest request,
+                                                       @RequestAttribute(ContentWebConfiguration.MEMBER_ATTRIBUTE) String member,
+                                                       @RequestParam(required = false) String usrTpc) {
+        String fileName = ContentFilePolicy.fileName(request.fileName());
+        String lowerName = fileName.toLowerCase(Locale.ROOT);
+        if (!lowerName.endsWith(".md") && !lowerName.endsWith(".markdown")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a Markdown file (.md or .markdown).");
+        }
+        // Draw the diagrams before the database transaction starts.
+        var diagrams = MarkdownDiagrams.render(request.body());
+        return content.createMarkdown(menuId, usrTpc, member, fileName, request.body(), request.allowAi(), diagrams);
     }
 
     @PutMapping("/api/blocks/{id}")
@@ -83,6 +100,10 @@ public class ContentController {
         if (ContentService.PLANT_UML_TYPE.equals(file.type())) {
             int extension = name.lastIndexOf('.');
             name = (extension > 0 ? name.substring(0, extension) : name) + (svg ? ".svg" : ".png");
+        } else if (ContentService.MARKDOWN_TYPE.equals(file.type())) {
+            // The saved file of a Markdown block is the JSON list of its drawn diagrams.
+            int extension = name.lastIndexOf('.');
+            name = (extension > 0 ? name.substring(0, extension) : name) + ".diagrams.json";
         }
         var disposition = (download || file.type().equals("file") ? ContentDisposition.attachment() : ContentDisposition.inline())
                 .filename(name, StandardCharsets.UTF_8).build();

@@ -35,6 +35,7 @@ import java.util.regex.Pattern;
 @Service
 public class ContentService {
     static final String PLANT_UML_TYPE = "plantuml";
+    static final String MARKDOWN_TYPE = "markdown";
     static final String SVG_CONTENT_TYPE = "image/svg+xml";
     private static final Set<String> TYPES = Set.of("text", "image", "video", "file");
     private static final Pattern FILE_PATH = Pattern.compile("(?:.*/)?api/files/([0-9a-fA-F-]{36})");
@@ -148,6 +149,20 @@ public class ContentService {
         return response(block, null);
     }
 
+    /** The member can be any signed-in account. The drawn PlantUML diagrams are saved as one JSON file. */
+    @Transactional
+    public BlockResponse createMarkdown(String menuId, String userType, String member, String fileName,
+                                        String source, Integer allowAi, byte[] diagrams) {
+        int flag = validatedAllowAi(allowAi);
+        String menu = menus.requireId(menuId, userType, true);
+        var block = new ContentBlock(MARKDOWN_TYPE, source, member);
+        block.setFile(fileName, MarkdownDiagrams.CONTENT_TYPE, diagrams.length);
+        block.attachTo(menu, nextOrder(menu), source, flag);
+        blocks.saveAndFlush(block);
+        payloads.storeData(block.getId(), Hibernate.getLobHelper().createBlob(diagrams));
+        return response(block, null);
+    }
+
     @Transactional
     public BlockResponse update(String id, UpdateRequest patch, String admin) {
         if (patch.allowAi() != null) validatedAllowAi(patch.allowAi());
@@ -155,6 +170,9 @@ public class ContentService {
         if (block.isCode() && patch.fileUrl() != null) throw badRequest("Use Add code to replace a saved source.");
         if (PLANT_UML_TYPE.equals(block.getType()) && (patch.body() != null || patch.fileUrl() != null)) {
             throw badRequest("Upload a new PlantUML file to change this diagram.");
+        }
+        if (MARKDOWN_TYPE.equals(block.getType()) && (patch.body() != null || patch.fileUrl() != null)) {
+            throw badRequest("Upload a new Markdown file to change this document.");
         }
         if (patch.body() != null) {
             String body = validatedBody(patch.body(), block.getType());
@@ -307,6 +325,7 @@ public class ContentService {
     public record UpdateRequest(String body, String fileUrl, Integer sortOrder, @JsonProperty("allow_ai") Integer allowAi) {
         public UpdateRequest(String body, String fileUrl, Integer sortOrder) { this(body, fileUrl, sortOrder, null); }
     }
+    public record MarkdownRequest(String body, String fileName, @JsonProperty("allow_ai") Integer allowAi) {}
     public record UploadResponse(String url, String type, String fileName, String contentType, long fileSize) {}
     public record OpenStateRequest(@JsonProperty("is_opened") Integer isOpened) {}
     public record OpenStateResponse(String id, @JsonProperty("is_opened") int isOpened) {}

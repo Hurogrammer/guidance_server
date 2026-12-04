@@ -10,6 +10,7 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 @Configuration
 public class ContentWebConfiguration implements WebMvcConfigurer {
     static final String ADMIN_ATTRIBUTE = "contentAdmin";
+    static final String MEMBER_ATTRIBUTE = "contentMember";
     private final ContentAdminClient auth;
 
     public ContentWebConfiguration(ContentAdminClient auth) { this.auth = auth; }
@@ -18,6 +19,20 @@ public class ContentWebConfiguration implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(adminInterceptor(auth))
                 .addPathPatterns("/api/files", "/api/files/**", "/api/blocks/**", "/api/menus/*/blocks");
+        registry.addInterceptor(memberInterceptor(auth)).addPathPatterns("/api/menus/*/markdown");
+    }
+
+    /** Markdown upload is open to every signed-in account, not only to admins. */
+    static HandlerInterceptor memberInterceptor(ContentAdminClient auth) {
+        return new HandlerInterceptor() {
+            @Override
+            public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+                if (!request.getMethod().equals("OPTIONS")) {
+                    request.setAttribute(MEMBER_ATTRIBUTE, auth.requireMember(request.getHeader("Authorization")));
+                }
+                return true;
+            }
+        };
     }
 
     static HandlerInterceptor adminInterceptor(ContentAdminClient auth) {
