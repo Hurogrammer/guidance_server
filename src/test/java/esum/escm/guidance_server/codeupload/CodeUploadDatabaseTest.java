@@ -79,6 +79,7 @@ class CodeUploadDatabaseTest {
         jdbc.execute(Files.readString(Path.of("sql/java-codes-upload.sql")));
         jdbc.execute(Files.readString(Path.of("sql/code-content-block-type.sql")));
         jdbc.execute(Files.readString(Path.of("sql/plantuml-content-block-type.sql")));
+        new ResourceDatabasePopulator(new FileSystemResource("sql/content-block-language-code.sql")).execute(database);
         jdbc.update("INSERT INTO `JAVA_CODES` (`PACKAGE`, `CLASS_NAME`, `CLASS_TYPE`, `LANGUAGE_NAME`, `CODE`) VALUES (?, ?, 'class', 'java', 'legacy source')",
                 LEGACY_PACKAGE, LEGACY_CLASS);
         jdbc.update("INSERT INTO `CONTENT BLOCKS` (ID, MENU_ID, SORT_ORDER, TYPE, BODY, CREATED_BY) VALUES ('legacy-code', 'menu-legacy', 1, 'code', ?, 'admin')",
@@ -153,6 +154,7 @@ class CodeUploadDatabaseTest {
         assertEquals(source.description(), block.body());
         assertEquals("", jdbc.queryForObject("SELECT BODY FROM `CONTENT BLOCKS` WHERE ID = ?", String.class, block.id()));
         assertEquals(0, block.allowAi());
+        assertEquals("not eng", block.languageCode());
         assertNull(block.fileUrl());
         assertEquals(source.code(), service.get(block.id()).code());
         assertTrue(content.list("menu-b").stream().noneMatch(item -> block.fileName().equals(item.fileName())));
@@ -288,6 +290,7 @@ class CodeUploadDatabaseTest {
             var conflict = results.stream().filter(row -> row.status() == HttpStatus.CONFLICT).findFirst().orElseThrow();
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", Integer.class));
             assertEquals(1, content.list("ADMIN01001001", "99").getFirst().allowAi());
+            assertEquals("eng", content.list("ADMIN01001001", "99").getFirst().languageCode());
             String confirmed = quote(conflict.revision());
             assertEquals(HttpStatus.NO_CONTENT, replace("ADMIN01001001", "99", python("two", 1), confirmed).status());
             var stale = replace("menu-b", null, python("세", 0), confirmed);
@@ -303,9 +306,12 @@ class CodeUploadDatabaseTest {
             assertEquals("Operator notes", operator.getFirst().body());
             assertEquals("세", service.get(operator.getFirst().id()).code());
             assertEquals(0, operator.getFirst().allowAi());
+            // Replacing the shared source changes ALLOW_AI and LANGUAGE_CODE on every linked page.
+            assertEquals("not eng", operator.getFirst().languageCode());
             assertEquals(".script.py", content.list("menu-b").getFirst().fileName());
             assertEquals("", content.list("menu-b").getFirst().body());
             assertEquals(0, content.list("menu-b").getFirst().allowAi());
+            assertEquals("not eng", content.list("menu-b").getFirst().languageCode());
             assertEquals("세", jdbc.queryForObject("SELECT `CODE` FROM `JAVA_CODES` WHERE `LANGUAGE_NAME`='python'", String.class));
         }
     }

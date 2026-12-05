@@ -36,6 +36,9 @@ public class ContentBlock {
     private String createdBy;
     @Column(name = "ALLOW_AI", nullable = false)
     private int allowAi;
+    // "eng" or "not eng". It follows the same judgment as ALLOW_AI.
+    @Column(name = "LANGUAGE_CODE", nullable = false, length = 10)
+    private String languageCode = "not eng";
     @Column(name = "IS_OPENED", nullable = false)
     private int opened = 1;
 
@@ -47,11 +50,12 @@ public class ContentBlock {
         this.createdBy = createdBy;
     }
 
-    public void attachTo(String menuId, int sortOrder, String body, int allowAi) {
+    public void attachTo(String menuId, int sortOrder, String body, int allowAi, String languageCode) {
         this.menuId = menuId;
         this.sortOrder = sortOrder;
         this.body = body;
         this.allowAi = allowAi;
+        this.languageCode = languageCode;
         this.opened = 1;
     }
 
@@ -70,11 +74,13 @@ public class ContentBlock {
     public long getFileSize() { return fileSize; }
     public int getSortOrder() { return sortOrder; }
     public int getAllowAi() { return allowAi; }
+    public String getLanguageCode() { return languageCode; }
     public int getOpened() { return opened; }
     public String getCreatedBy() { return createdBy; }
 
     public void setBody(String body) { this.body = body; }
     public void setAllowAi(int allowAi) { this.allowAi = allowAi; }
+    public void setLanguageCode(String languageCode) { this.languageCode = languageCode; }
     public void setSortOrder(int sortOrder) { this.sortOrder = sortOrder; }
     public void setOpened(int opened) { this.opened = opened; }
 

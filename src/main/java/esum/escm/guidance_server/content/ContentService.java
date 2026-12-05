@@ -77,17 +77,19 @@ public class ContentService {
         if (body != null) saveCodeDescription(menu, reference, body);
         if (existing.isPresent()) {
             existing.get().setAllowAi(flag);
+            existing.get().setLanguageCode(LanguageCode.of(flag));
         } else {
             var block = new ContentBlock("code", "", admin);
             block.setFile(reference, null, 0);
-            block.attachTo(menu, nextOrder(menu), "", flag);
+            block.attachTo(menu, nextOrder(menu), "", flag, LanguageCode.of(flag));
             blocks.save(block);
         }
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
     public void updateLinkedCodeAllowAi(String reference, Integer allowAi) {
-        blocks.updateLinkedAllowAi(reference, validatedAllowAi(allowAi));
+        int flag = validatedAllowAi(allowAi);
+        blocks.updateLinkedAllowAi(reference, flag, LanguageCode.of(flag));
     }
 
     public String codeReference(String id) {
@@ -122,17 +124,20 @@ public class ContentService {
         if (request.type() == null || !TYPES.contains(request.type())) throw badRequest("Choose text, image, video, or file content");
         String body = validatedBody(request.body() == null ? "" : request.body(), request.type());
         int allowAi = validatedAllowAi(request.allowAi());
+        // Text follows allow_ai. An image, video or file sends language_code for its caption.
+        String language = request.languageCode() == null
+                ? LanguageCode.of(allowAi) : LanguageCode.validated(request.languageCode());
         String menu = menus.requireId(menuId, userType, true);
         int order = nextOrder(menu);
         if (request.type().equals("text")) {
             if (request.fileUrl() != null) throw badRequest("Text blocks cannot contain a file URL");
             var block = new ContentBlock("text", body, admin);
-            block.attachTo(menu, order, body, allowAi);
+            block.attachTo(menu, order, body, allowAi, language);
             return response(blocks.save(block), null);
         }
         var upload = pendingUpload(fileId(request.fileUrl()), admin);
         if (!upload.getType().equals(request.type())) throw badRequest("The uploaded file does not match the block type");
-        upload.attachTo(menu, order, body, allowAi);
+        upload.attachTo(menu, order, body, allowAi, language);
         return response(upload, null);
     }
 
@@ -143,7 +148,7 @@ public class ContentService {
         String menu = menus.requireId(menuId, userType, true);
         var block = new ContentBlock(PLANT_UML_TYPE, source, admin);
         block.setFile(fileName, SVG_CONTENT_TYPE, svg.length);
-        block.attachTo(menu, nextOrder(menu), source, flag);
+        block.attachTo(menu, nextOrder(menu), source, flag, LanguageCode.of(flag));
         blocks.saveAndFlush(block);
         payloads.storeData(block.getId(), Hibernate.getLobHelper().createBlob(svg));
         return response(block, null);
@@ -157,7 +162,7 @@ public class ContentService {
         String menu = menus.requireId(menuId, userType, true);
         var block = new ContentBlock(MARKDOWN_TYPE, source, member);
         block.setFile(fileName, MarkdownDiagrams.CONTENT_TYPE, diagrams.length);
-        block.attachTo(menu, nextOrder(menu), source, flag);
+        block.attachTo(menu, nextOrder(menu), source, flag, LanguageCode.of(flag));
         blocks.saveAndFlush(block);
         payloads.storeData(block.getId(), Hibernate.getLobHelper().createBlob(diagrams));
         return response(block, null);
@@ -185,6 +190,7 @@ public class ContentService {
     @Transactional
     public BlockResponse update(String id, UpdateRequest patch, String admin) {
         if (patch.allowAi() != null) validatedAllowAi(patch.allowAi());
+        if (patch.languageCode() != null) LanguageCode.validated(patch.languageCode());
         var block = lockPublishedBlock(id);
         if (block.isCode() && patch.fileUrl() != null) throw badRequest("Use Add code to replace a saved source.");
         if (PLANT_UML_TYPE.equals(block.getType()) && (patch.body() != null || patch.fileUrl() != null)) {
@@ -198,7 +204,12 @@ public class ContentService {
             if (block.isCode()) saveCodeDescription(block.getMenuId(), block.codeReference(), body);
             else block.setBody(body);
         }
-        if (patch.allowAi() != null) block.setAllowAi(patch.allowAi());
+        if (patch.allowAi() != null) {
+            block.setAllowAi(patch.allowAi());
+            // Without its own language_code, the block follows the new allow_ai.
+            if (patch.languageCode() == null) block.setLanguageCode(LanguageCode.of(patch.allowAi()));
+        }
+        if (patch.languageCode() != null) block.setLanguageCode(patch.languageCode());
         if (patch.sortOrder() != null) {
             if (patch.sortOrder() < 1) throw badRequest("sortOrder must be at least 1");
             block.setSortOrder(patch.sortOrder());
@@ -308,7 +319,8 @@ public class ContentService {
         String url = block.isCode() || block.getFileName() == null ? null : "/api/files/" + block.getId();
         String fileName = block.isCode() ? block.codeReference() : block.getFileName();
         return new BlockResponse(block.getId(), block.getMenuId(), block.getType(), text, url,
-                block.getSortOrder(), fileName, block.getContentType(), block.getFileSize(), block.getAllowAi(), block.getOpened());
+                block.getSortOrder(), fileName, block.getContentType(), block.getFileSize(), block.getAllowAi(), block.getOpened(),
+                block.getLanguageCode());
     }
 
     private int validatedAllowAi(Integer value) {
@@ -336,13 +348,21 @@ public class ContentService {
     private static ResponseStatusException notFound(String message) { return new ResponseStatusException(HttpStatus.NOT_FOUND, message); }
 
     public record CreateRequest(String type, String body, String fileUrl, String fileName, String contentType, Long fileSize,
-                                @JsonProperty("allow_ai") Integer allowAi) {
+                                @JsonProperty("allow_ai") Integer allowAi, @JsonProperty("language_code") String languageCode) {
+        public CreateRequest(String type, String body, String fileUrl, String fileName, String contentType, Long fileSize,
+                             Integer allowAi) {
+            this(type, body, fileUrl, fileName, contentType, fileSize, allowAi, null);
+        }
         public CreateRequest(String type, String body, String fileUrl, String fileName, String contentType, Long fileSize) {
-            this(type, body, fileUrl, fileName, contentType, fileSize, null);
+            this(type, body, fileUrl, fileName, contentType, fileSize, null, null);
         }
     }
-    public record UpdateRequest(String body, String fileUrl, Integer sortOrder, @JsonProperty("allow_ai") Integer allowAi) {
-        public UpdateRequest(String body, String fileUrl, Integer sortOrder) { this(body, fileUrl, sortOrder, null); }
+    public record UpdateRequest(String body, String fileUrl, Integer sortOrder, @JsonProperty("allow_ai") Integer allowAi,
+                                @JsonProperty("language_code") String languageCode) {
+        public UpdateRequest(String body, String fileUrl, Integer sortOrder, Integer allowAi) {
+            this(body, fileUrl, sortOrder, allowAi, null);
+        }
+        public UpdateRequest(String body, String fileUrl, Integer sortOrder) { this(body, fileUrl, sortOrder, null, null); }
     }
     public record MarkdownRequest(String body, String fileName, @JsonProperty("allow_ai") Integer allowAi) {}
     public record UploadResponse(String url, String type, String fileName, String contentType, long fileSize) {}
@@ -350,7 +370,12 @@ public class ContentService {
     public record OpenStateResponse(String id, @JsonProperty("is_opened") int isOpened) {}
     public record BlockResponse(String id, String menuId, String type, String body, String fileUrl, int sortOrder,
                                 String fileName, String contentType, long fileSize, @JsonProperty("allow_ai") int allowAi,
-                                @JsonProperty("is_opened") int isOpened) {
+                                @JsonProperty("is_opened") int isOpened, @JsonProperty("language_code") String languageCode) {
+        public BlockResponse(String id, String menuId, String type, String body, String fileUrl, int sortOrder,
+                             String fileName, String contentType, long fileSize, int allowAi, int isOpened) {
+            this(id, menuId, type, body, fileUrl, sortOrder, fileName, contentType, fileSize, allowAi, isOpened,
+                    LanguageCode.of(allowAi));
+        }
         public BlockResponse(String id, String menuId, String type, String body, String fileUrl, int sortOrder,
                              String fileName, String contentType, long fileSize, int allowAi) {
             this(id, menuId, type, body, fileUrl, sortOrder, fileName, contentType, fileSize, allowAi, 1);

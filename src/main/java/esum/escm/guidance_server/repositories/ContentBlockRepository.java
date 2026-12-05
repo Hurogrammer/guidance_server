@@ -11,7 +11,8 @@ import java.util.Optional;
 
 public interface ContentBlockRepository extends JpaRepository<ContentBlock, String> {
     String SELECT_METADATA = """
-            SELECT ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CONTENT_TYPE, FILE_SIZE, CREATED_BY, ALLOW_AI, IS_OPENED
+            SELECT ID, MENU_ID, SORT_ORDER, TYPE, BODY, FILE_NAME, CONTENT_TYPE, FILE_SIZE, CREATED_BY, ALLOW_AI,
+                   LANGUAGE_CODE, IS_OPENED
             FROM `CONTENT BLOCKS`
             """;
 
@@ -33,11 +34,12 @@ public interface ContentBlockRepository extends JpaRepository<ContentBlock, Stri
 
     @Modifying(flushAutomatically = true)
     @Query(value = """
-            UPDATE `CONTENT BLOCKS` SET ALLOW_AI = :flag
+            UPDATE `CONTENT BLOCKS` SET ALLOW_AI = :flag, LANGUAGE_CODE = :language
             WHERE TYPE = 'code' AND MENU_ID IS NOT NULL
-              AND CAST(COALESCE(FILE_NAME, BODY) AS BINARY) = :reference AND ALLOW_AI <> :flag
+              AND CAST(COALESCE(FILE_NAME, BODY) AS BINARY) = :reference
+              AND (ALLOW_AI <> :flag OR LANGUAGE_CODE <> :language)
             """, nativeQuery = true)
-    void updateLinkedAllowAi(@Param("reference") String reference, @Param("flag") int flag);
+    void updateLinkedAllowAi(@Param("reference") String reference, @Param("flag") int flag, @Param("language") String language);
 
     @Modifying(flushAutomatically = true)
     @Query("delete from ContentBlock block where block.menuId = :menuId")
